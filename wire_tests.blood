@@ -1,0 +1,52 @@
+namespace wamcp
+
+priv fn hex_of(n: Node) -> str { std.enc.hex_str(encode_node(n, TokenIndex.new()).view_of()) }
+
+test "nodes encode to the same bytes as the Go client" {
+    let user = Jid.new("41791234567", USER_SERVER)
+    let device = Jid { device: 12, ..user.clone() }
+    let lid = Jid { device: 3, ..Jid.new("123456789012345", LID_SERVER) }
+    let group = Jid.new("120363021234567890", GROUP_SERVER)
+    assert hex_of(Node.new("iq").text("id", "123.45-6").with_children([Node.new("ping")])) == "00f8041908ff04123b45a6f801f80156"
+    assert hex_of(Node.new("message").jid("to", user)) == "00f8031311faff8641791234567f03"
+    assert hex_of(Node.new("message").jid("to", device)) == "00f8031311f7000cff8641791234567f"
+    assert hex_of(Node.new("message").jid("to", lid)) == "00f8031311f70103ff88123456789012345f"
+    assert hex_of(Node.new("message").jid("to", group).with_bytes(std.bytes.of_str("hello"))) == "00f8041311faff091203630212345678901cfc0568656c6c6f"
+    assert hex_of(Node.new("iq").jid("to", Jid.new("", USER_SERVER))) == "00f8031911fa0003"
+    assert hex_of(Node.new("message").text("id", "3EB0ABCDEF0123456")) == "00f8031308fb893eb0abcdef0123456f"
+    assert hex_of(Node.new("body").with_bytes(std.bytes.of_str("ciao 👋 è"))) == "00f802ed75fc0c6369616f20f09f918b20c3a8"
+}
+
+test "a long payload survives a round trip" {
+    let long: Vec<u8> = []
+    for i in 0..70000 { long.push((i % 256).to_u8()) }
+    let raw = encode_node(Node.new("enc").with_bytes(long.clone()), TokenIndex.new())
+    let back = decode_node(raw.view_of())?
+    assert back.tag == "enc"
+    assert back.bytes() == long
+}
+
+test "decoding restores tags, attributes, addresses and children" {
+    let raw = std.enc.hex_decode_vec("00f8041908ff04123b45a6f801f80156")?
+    let ping = decode_node(raw.view_of())?
+    assert ping.tag == "iq"
+    assert ping.attr("id") == "123.45-6"
+    assert ping.child("ping") is .Some(_)
+    let addressed = decode_node(std.enc.hex_decode_vec("00f8031311f7000cff8641791234567f")?.view_of())?
+    assert addressed.attr("to") == "41791234567:12@s.whatsapp.net"
+    let hidden = decode_node(std.enc.hex_decode_vec("00f8031311f70103ff88123456789012345f")?.view_of())?
+    assert hidden.attr("to") == "123456789012345:3@lid"
+}
+
+test "truncated input fails instead of trapping" {
+    let raw = std.enc.hex_decode_vec("00f8041311faff091203630212345678901cfc0568656c6c6f")?
+    for n in 0..raw.len() {
+        assert (try decode_node(raw.view_of()[0..n])) is .Err(_)
+    }
+}
+
+test "addresses parse and print" {
+    for text in ["41791234567:12@s.whatsapp.net", "123@lid", "120363021234567890@g.us", "s.whatsapp.net"] {
+        assert Jid.parse(text).to_text() == text
+    }
+}

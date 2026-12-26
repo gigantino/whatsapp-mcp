@@ -1,0 +1,150 @@
+namespace wamcp
+
+pub enum Change {
+    New
+    Reaction(str)
+    Edit(str)
+    Delete(str)
+}
+
+pub struct Body {
+    pub kind: str
+    pub text: str
+    pub quoted: str
+    pub change: Change
+}
+
+priv const WRAPPERS: [u64; 21] = [37, 40, 53, 55, 58, 59, 62, 74, 87, 90, 91, 92, 93, 95, 96, 99, 101, 103, 104, 106, 118]
+
+pub fn unwrap_message(data: [u8]) -> Vec<u8> {
+    let current = data.to_vec()
+    for _ in 0..8 {
+        let inner: Option<Vec<u8>> = .None
+        if pb_find(current.view_of(), 31) is .Some(sent) { inner = pb_find(sent.view_of(), 2) }
+        for w in WRAPPERS {
+            if inner is .None && pb_find(current.view_of(), w) is .Some(wrapped) { inner = pb_find(wrapped.view_of(), 1) }
+        }
+        let .Some(next) = inner else { break }
+        current = next
+    }
+    current
+}
+
+priv fn quoted_in(m: [u8]) -> str {
+    if pb_find(m, 17) is .Some(ctx) { pb_text(ctx.view_of(), 1) } else { "" }
+}
+
+priv fn plain(kind: str, text: str) -> Body {
+    Body { kind: kind.clone(), text: text.clone(), quoted: "", change: .New }
+}
+
+pub fn read_body(data: [u8]) -> Option<Body> {
+    let inner = unwrap_message(data)
+    let m = inner.view_of()
+    if pb_find(m, 1) is .Some(t) { return .Some(plain("text", std.text.from_utf8_lossy(t.view_of()))) }
+    if pb_find(m, 6) is .Some(x) {
+        return .Some(Body { quoted: quoted_in(x.view_of()), ..plain("text", pb_text(x.view_of(), 1)) })
+    }
+    if pb_find(m, 3) is .Some(x) {
+        let v = x.view_of()
+        return .Some(Body { quoted: quoted_in(v), ..plain("image", pb_text(v, 3)) })
+    }
+    for field in [9u64, 66u64] {
+        if pb_find(m, field) is .Some(x) {
+            let v = x.view_of()
+            return .Some(Body { quoted: quoted_in(v), ..plain("video", pb_text(v, 7)) })
+        }
+    }
+    if pb_find(m, 8) is .Some(x) {
+        let v = x.view_of()
+        let kind = if pb_flag(v, 6) { "voice" } else { "audio" }
+        let seconds = pb_uint(v, 5) ?? 0
+        return .Some(Body { quoted: quoted_in(v), ..plain(kind, "${seconds}s") })
+    }
+    if pb_find(m, 7) is .Some(x) {
+        let v = x.view_of()
+        let caption = pb_text(v, 20)
+        let name = pb_text(v, 8)
+        let text = if caption.is_empty() || caption == name { name } else { "$name: $caption" }
+        return .Some(Body { quoted: quoted_in(v), ..plain("document", text) })
+    }
+    if pb_find(m, 26) is .Some(x) {
+        let v = x.view_of()
+        return .Some(Body { quoted: quoted_in(v), ..plain("sticker", pb_text(v, 25)) })
+    }
+    if pb_find(m, 4) is .Some(x) { return .Some(plain("contact", pb_text(x.view_of(), 1))) }
+    if pb_find(m, 13) is .Some(x) { return .Some(plain("contact", pb_text(x.view_of(), 1))) }
+    for field in [5u64, 18u64] {
+        if pb_find(m, field) is .Some(x) {
+            let v = x.view_of()
+            let label = if field == 5 { "${pb_text(v, 3)} ${pb_text(v, 4)}" } else { "" }
+            return .Some(plain("location", "${label.trim()} (${pb_double(v, 1)}, ${pb_double(v, 2)})".trim()))
+        }
+    }
+    for field in [49u64, 60u64, 64u64, 111u64, 119u64] {
+        if pb_find(m, field) is .Some(x) {
+            let text = pb_text(x.view_of(), 2)
+            for o in pb_list(x.view_of(), 3) { text = "$text\n- ${pb_text(o.view_of(), 1)}" }
+            return .Some(plain("poll", text))
+        }
+    }
+    if pb_find(m, 46) is .Some(x) {
+        let key = pb_bytes(x.view_of(), 1)
+        return .Some(Body { change: .Reaction(pb_text(key.view_of(), 3)), ..plain("reaction", pb_text(x.view_of(), 2)) })
+    }
+    if pb_find(m, 12) is .Some(x) {
+        let v = x.view_of()
+        let target = pb_text(pb_bytes(v, 1).view_of(), 3)
+        if pb_find(v, 14) is .Some(edited) {
+            let after = read_body(edited.view_of()) ?? return .None
+            return .Some(Body { change: .Edit(target), ..plain("edit", after.text) })
+        }
+        if (pb_uint(v, 2) ?? 0) == 0 && !target.is_empty() {
+            return .Some(Body { change: .Delete(target), ..plain("delete", "") })
+        }
+        return .None
+    }
+    if pb_find(m, 28) is .Some(x) { return .Some(plain("group invite", pb_text(x.view_of(), 4))) }
+    if pb_find(m, 75) is .Some(x) { return .Some(plain("event", pb_text(x.view_of(), 3))) }
+    for field in [25u64, 36u64, 39u64, 42u64, 43u64, 45u64, 48u64, 30u64, 38u64, 83u64] {
+        if pb_find(m, field) is .Some(_) { return .Some(plain("other", "Message type not shown here")) }
+    }
+    .None
+}
+
+pub fn text_message(text: str, quoted: str, quoted_sender: str, quoted_text: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if quoted.is_empty() {
+        w.present_string(1, text)
+        return w.view_of().to_vec()
+    }
+    let original = proto.Writer.new()
+    original.present_string(1, quoted_text)
+    let ctx = proto.Writer.new()
+    ctx.string(1, quoted)
+    ctx.string(2, quoted_sender)
+    ctx.message(3, original.view_of())
+    let x = proto.Writer.new()
+    x.present_string(1, text)
+    x.message(17, ctx.view_of())
+    w.message(6, x.view_of())
+    w.view_of().to_vec()
+}
+
+pub fn device_sent(destination: str, message: [u8]) -> Vec<u8> {
+    let inner = proto.Writer.new()
+    inner.string(1, destination)
+    inner.message(2, message)
+    let w = proto.Writer.new()
+    w.message(31, inner.view_of())
+    w.view_of().to_vec()
+}
+
+pub fn sender_key_message(group: str, distribution: [u8]) -> Vec<u8> {
+    let inner = proto.Writer.new()
+    inner.string(1, group)
+    inner.bytes(2, distribution)
+    let w = proto.Writer.new()
+    w.message(2, inner.view_of())
+    w.view_of().to_vec()
+}

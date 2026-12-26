@@ -1,0 +1,86 @@
+namespace wamcp
+
+priv fn history_message(mut db: bsqlite.Database, own: Jid, chat: Jid, info: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = pb_bytes(info, 1)
+    let id = pb_text(key.view_of(), 3)
+    let body = read_body(pb_bytes(info, 2).view_of()) ?? return
+    if id.is_empty() { return }
+    let from_me = pb_flag(key.view_of(), 2)
+    let member = pb_text(key.view_of(), 4)
+    if member.is_empty() { member = pb_text(info, 5) }
+    let sender = if from_me { own.bare() } else if chat.is_group() { Jid.parse(member).bare() } else { chat.bare() }
+    let push_name = pb_text(info, 19)
+    if !from_me { name_contact(mut db, sender, "", push_name)? }
+    let at = (pb_uint(info, 3) ?? 0).to_i64()
+    save_message(mut db, Stamp { chat: chat.clone(), sender, id, from_me, at }, body, false)?
+}
+
+priv fn history_chat(mut db: bsqlite.Database, own: Jid, data: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chat = Jid.parse(pb_text(data, 1))
+    if chat.user.is_empty() || chat.server == BROADCAST_SERVER || chat.server == "newsletter" { return }
+    learn_lid(mut db, chat, Jid.parse(pb_text(data, 39)))?
+    learn_lid(mut db, chat, Jid.parse(pb_text(data, 42)))?
+    let name = pb_text(data, 13)
+    if name.is_empty() { name = pb_text(data, 38) }
+    let at: u64 = 0
+    for field in [5u64, 12u64] {
+        let v = pb_uint(data, field) ?? 0
+        if v > at { at = v }
+    }
+    let shown_as = shown(mut db, chat)?
+    let unread = ((pb_uint(data, 6) ?? 0) & 0xffff).to_i64()
+    let args = [
+        bsqlite.OwnedVal.text(shown_as), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.Int(unread),
+        bsqlite.OwnedVal.Int(at.to_i64()), bsqlite.OwnedVal.bool(pb_flag(data, 16)),
+    ]
+    let _ = db.exec_params("INSERT INTO chats (jid, name, unread, last_at, archived) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (jid) DO UPDATE SET name = CASE WHEN ?2 = '' THEN name ELSE ?2 END, last_at = MAX(last_at, ?4), archived = ?5", args)?
+    if !chat.is_group() { name_contact(mut db, chat, name, "")? }
+    let token = pb_bytes(data, 21)
+    if !token.is_empty() { save_token(mut db, chat, token.view_of(), (pb_uint(data, 22) ?? 0).to_i64())? }
+    for m in pb_list(data, 2) { history_message(mut db, own, chat, pb_bytes(m.view_of(), 1).view_of())? }
+}
+
+pub fn absorb_history(mut db: bsqlite.Database, own: Jid, data: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction({ mut tx =>
+        for m in pb_list(data, 15) { learn_lid(mut tx, Jid.parse(pb_text(m.view_of(), 1)), Jid.parse(pb_text(m.view_of(), 2)))? }
+        for c in pb_list(data, 20) {
+            let v = c.view_of()
+            let pn = Jid.parse(pb_text(v, 1))
+            let lid = Jid.parse(pb_text(v, 2))
+            learn_lid(mut tx, pn, lid)?
+            let name = pb_text(v, 3)
+            if name.is_empty() { name = pb_text(v, 4) }
+            name_contact(mut tx, if pn.user.is_empty() { lid.clone() } else { pn.clone() }, name, "")?
+        }
+        for p in pb_list(data, 7) {
+            let name = pb_text(p.view_of(), 2)
+            let who = Jid.parse(pb_text(p.view_of(), 1))
+            if name == "-" || shown(mut tx, who)?.ends_with(LID_SERVER) { continue }
+            name_contact(mut tx, who, "", name)?
+        }
+        let salt = pb_bytes(data, 19)
+        if !salt.is_empty() { put(mut tx, "nct_salt", salt.view_of())? }
+    })?
+    for c in pb_list(data, 2) {
+        db.transaction({ mut tx => history_chat(mut tx, own, c.view_of())? })?
+    }
+}
+
+@derive(Eq, Show)
+pub enum MediaError { Tampered, Unavailable(str) }
+
+pub struct Remote { pub keys: str, pub path: str, pub key: Vec<u8>, pub sha: Vec<u8>, pub enc_sha: Vec<u8> }
+
+pub fn open_media(key: [u8], label: str, sealed: [u8], sha: [u8], enc_sha: [u8]) -> Vec<u8> fails { MediaError } {
+    if sealed.len() <= 10 { fail .Tampered }
+    if std.crypto.sha256(sealed)[0..32] != enc_sha { fail .Tampered }
+    let prk = std.crypto.hkdf_sha256_extract([0u8; 32], key)
+    let keys = try { std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str("WhatsApp $label Keys"), 112)? } catch { _ => fail MediaError.Tampered }
+    let k = keys.view_of()
+    let body = sealed[0..sealed.len() - 10]
+    let mac = std.crypto.hmac_sha256(k[48..80], joined([k[0..16], body]).view_of())
+    if mac[0..10] != sealed[sealed.len() - 10..sealed.len()] { fail .Tampered }
+    let plain = cbc_decrypt(k[16..48], k[0..16], body) ?? fail MediaError.Tampered
+    if std.crypto.sha256(plain.view_of())[0..32] != sha { fail .Tampered }
+    plain
+}

@@ -1,0 +1,63 @@
+namespace wamcp
+
+pub const USER_SERVER: str = "s.whatsapp.net"
+pub const GROUP_SERVER: str = "g.us"
+pub const LID_SERVER: str = "lid"
+pub const BROADCAST_SERVER: str = "broadcast"
+pub const HOSTED_SERVER: str = "hosted"
+pub const HOSTED_LID_SERVER: str = "hosted.lid"
+
+@derive(Eq, Show, Hash)
+pub struct Jid {
+    pub user: str
+    pub server: str
+    pub device: u16 = 0
+}
+
+pub fn Jid.new(user: str, server: str) -> Jid { Jid { user: user.clone(), server: server.clone() } }
+
+pub fn Jid.server_only() -> Jid { Jid.new("", USER_SERVER) }
+
+pub fn Jid.parse(text: str) -> Jid {
+    let at = text.find("@") ?? return Jid.new("", text)
+    let user: str = text[0..at].clone()
+    let server: str = text[at + 1..text.len()].clone()
+    let device: u16 = 0
+    if (try user.find(":")) is .Ok(colon) {
+        device = (std.num.parse_u64(user[colon + 1..user.len()]) ?? 0).to_u16()
+        user = user[0..colon].clone()
+    }
+    if (try user.find(".")) is .Ok(dot) { user = user[0..dot].clone() }
+    Jid { user, server, device }
+}
+
+pub fn Jid.to_text(j: Jid) -> str {
+    if j.user.is_empty() { return j.server.clone() }
+    if j.device > 0 { return "${j.user}:${j.device}@${j.server}" }
+    "${j.user}@${j.server}"
+}
+
+pub fn Jid.bare(j: Jid) -> Jid { Jid.new(j.user, j.server) }
+
+pub fn Jid.is_empty(j: Jid) -> bool { j.server.is_empty() }
+
+pub fn Jid.is_group(j: Jid) -> bool { j.server == GROUP_SERVER }
+
+pub fn Jid.domain(j: Jid) -> u8 {
+    if j.server == LID_SERVER { 1 } else if j.server == HOSTED_SERVER { 128 } else if j.server == HOSTED_LID_SERVER { 129 } else { 0 }
+}
+
+pub fn Jid.signal_address(j: Jid) -> str {
+    let domain = j.domain()
+    if domain == 0 { "${j.user}:${j.device}" } else { "${j.user}_$domain:${j.device}" }
+}
+
+pub fn Jid.from_domain(user: str, domain: u8, device: u8) -> Jid {
+    let server = match domain {
+        1 => LID_SERVER
+        128 => HOSTED_SERVER
+        129 => HOSTED_LID_SERVER
+        _ => USER_SERVER
+    }
+    Jid { device: device.to_u16(), ..Jid.new(user, server) }
+}

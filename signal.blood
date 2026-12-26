@@ -1,0 +1,461 @@
+namespace wamcp
+
+@derive(Eq, Show)
+pub enum SignalError { NoSession, NoSenderKey, BadMessage, BadMac, BadSignature, Duplicate, TooFarAhead, UnknownPreKey, Untrusted }
+
+priv const SKIP_MAX: u32 = 2000
+priv const SKIPPED_KEPT: u64 = 2000
+priv const CHAINS_KEPT: u64 = 5
+priv const SESSIONS_KEPT: u64 = 40
+priv const SENDER_KEYS_KEPT: u64 = 5
+
+pub struct Pair { pub secret: [u8; 32], pub public: [u8; 32] }
+
+pub fn Pair.from_secret(secret: [u8; 32]) -> Pair {
+    let clamped = secret
+    clamped[0] = clamped[0] & 248
+    clamped[31] = (clamped[31] & 127) | 64
+    Pair { secret: clamped, public: std.crypto.x25519_public(clamped) }
+}
+
+pub struct SkippedKey { pub index: u32, pub seed: [u8; 32] }
+
+pub struct ReceiverChain { pub ratchet: [u8; 32], pub key: [u8; 32], pub index: u32, pub skipped: Vec<SkippedKey> }
+
+pub struct PendingPreKey { pub prekey_id: Option<u32>, pub signed_id: u32, pub base: [u8; 32] }
+
+pub struct Session {
+    pub local_identity: [u8; 32]
+    pub remote_identity: [u8; 32]
+    pub remote_registration: u32
+    pub base: [u8; 32]
+    pub root: [u8; 32]
+    pub ratchet: Pair
+    pub chain: [u8; 32]
+    pub index: u32
+    pub previous_counter: u32
+    pub receivers: Vec<ReceiverChain>
+    pub pending: Option<PendingPreKey>
+}
+
+pub struct SessionRecord { pub states: Vec<Session> }
+
+pub struct Bundle {
+    pub registration: u32
+    pub identity: [u8; 32]
+    pub signed_id: u32
+    pub signed_key: [u8; 32]
+    pub signature: Vec<u8>
+    pub prekey_id: Option<u32>
+    pub prekey: [u8; 32]
+}
+
+@derive(Eq, Show, Copy)
+pub enum CipherKind { Message, PreKey }
+
+pub struct Sealed { pub kind: CipherKind, pub bytes: Vec<u8> }
+
+pub struct PreKeyEnvelope {
+    pub registration: u32
+    pub prekey_id: Option<u32>
+    pub signed_id: u32
+    pub base: [u8; 32]
+    pub identity: [u8; 32]
+    pub message: Vec<u8>
+}
+
+priv struct Parsed { ratchet: [u8; 32], counter: u32, body: Vec<u8> }
+
+priv fn signal_key(public: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = [5]
+    for b in public { out.push(b) }
+    out
+}
+
+priv fn read_signal_key(data: [u8]) -> [u8; 32] fails { SignalError } {
+    if data.len() != 33 || data[0] != 5 { fail SignalError.BadMessage }
+    to_key32(data[1..33]) ?? fail SignalError.BadMessage
+}
+
+priv fn agree(secret: [u8; 32], public: [u8; 32]) -> [u8; 32] fails { SignalError } {
+    std.crypto.x25519_shared(secret, public) ?? fail SignalError.BadMessage
+}
+
+priv fn derive_pair(salt: [u8; 32], input: [u8], info: str) -> ([u8; 32], [u8; 32]) {
+    let prk = std.crypto.hkdf_sha256_extract(salt, input)
+    let okm: [u8; 64] = [0; 64]
+    std.crypto.hkdf_sha256_expand_into(prk, info, mut okm) ?? ()
+    let a: [u8; 32] = [0; 32]
+    let b: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        a[i] = okm[i]
+        b[i] = okm[32 + i]
+    }
+    (a, b)
+}
+
+priv fn chain_seed(chain: [u8; 32]) -> [u8; 32] { std.crypto.hmac_sha256(chain, b"\x01") }
+
+priv fn chain_next(chain: [u8; 32]) -> [u8; 32] { std.crypto.hmac_sha256(chain, b"\x02") }
+
+priv fn message_keys(seed: [u8; 32]) -> [u8; 80] {
+    let zero: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zero, seed)
+    let okm: [u8; 80] = [0; 80]
+    std.crypto.hkdf_sha256_expand_into(prk, "WhisperMessageKeys", mut okm) ?? ()
+    okm
+}
+
+priv fn message_mac(key: [u8], sender: [u8; 32], receiver: [u8; 32], body: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(signal_key(sender).view_of())
+    m.update(signal_key(receiver).view_of())
+    m.update(body)
+    m.finish()
+}
+
+priv fn first_keys(secrets: Vec<[u8; 32]>) -> ([u8; 32], [u8; 32]) {
+    let input: Vec<u8> = Vec.filled(32, 0xff)
+    for s in secrets {
+        for b in s { input.push(b) }
+    }
+    let zero: [u8; 32] = [0; 32]
+    derive_pair(zero, input.view_of(), "WhisperText")
+}
+
+pub fn Session.initiate(identity: Pair, bundle: Bundle, base: Pair, ratchet: Pair) -> Session fails { SignalError } {
+    let signed = signal_key(bundle.signed_key)
+    if !xeddsa_verify(bundle.identity, signed.view_of(), bundle.signature.view_of()) { fail SignalError.BadSignature }
+    let secrets: Vec<[u8; 32]> = [
+        agree(identity.secret, bundle.signed_key)?,
+        agree(base.secret, bundle.identity)?,
+        agree(base.secret, bundle.signed_key)?,
+    ]
+    if bundle.prekey_id is .Some(_) { secrets.push(agree(base.secret, bundle.prekey)?) }
+    let (root, chain) = first_keys(secrets)
+    let (next_root, sending) = derive_pair(root, agree(ratchet.secret, bundle.signed_key)?, "WhisperRatchet")
+    Session {
+        local_identity: identity.public
+        remote_identity: bundle.identity
+        remote_registration: bundle.registration
+        base: base.public
+        root: next_root
+        ratchet: ratchet.clone()
+        chain: sending
+        index: 0
+        previous_counter: 0
+        receivers: [ReceiverChain { ratchet: bundle.signed_key, key: chain, index: 0, skipped: [] }]
+        pending: .Some(PendingPreKey { prekey_id: bundle.prekey_id, signed_id: bundle.signed_id, base: base.public })
+    }
+}
+
+pub fn Session.accept(identity: Pair, signed: Pair, prekey: Option<Pair>, envelope: PreKeyEnvelope) -> Session fails { SignalError } {
+    let secrets: Vec<[u8; 32]> = [
+        agree(signed.secret, envelope.identity)?,
+        agree(identity.secret, envelope.base)?,
+        agree(signed.secret, envelope.base)?,
+    ]
+    if prekey is .Some(p) { secrets.push(agree(p.secret, envelope.base)?) }
+    let (root, chain) = first_keys(secrets)
+    Session {
+        local_identity: identity.public
+        remote_identity: envelope.identity
+        remote_registration: envelope.registration
+        base: envelope.base
+        root
+        ratchet: signed.clone()
+        chain
+        index: 0
+        previous_counter: 0
+        receivers: []
+        pending: .None
+    }
+}
+
+pub fn Session.encrypt(mut s: Session, registration: u32, plain: [u8]) -> Sealed fails { SignalError } {
+    let keys = message_keys(chain_seed(s.chain))
+    let body = cbc_encrypt(keys[0..32], keys[64..80], plain) ?? fail SignalError.BadMessage
+    let w = proto.Writer.new()
+    w.bytes(1, signal_key(s.ratchet.public).view_of())
+    w.present_uint32(2, s.index)
+    w.present_uint32(3, s.previous_counter)
+    w.bytes(4, body.view_of())
+    let out: Vec<u8> = [0x33]
+    for b in w.view_of() { out.push(b) }
+    let mac = message_mac(keys[32..64], s.local_identity, s.remote_identity, out.view_of())
+    for i in 0..8 { out.push(mac[i]) }
+    s.chain = chain_next(s.chain)
+    s.index += 1
+    let .Some(p) = s.pending else { return Sealed { kind: .Message, bytes: out } }
+    let e = proto.Writer.new()
+    if p.prekey_id is .Some(id) { e.present_uint32(1, id) }
+    e.bytes(2, signal_key(p.base).view_of())
+    e.bytes(3, signal_key(s.local_identity).view_of())
+    e.bytes(4, out.view_of())
+    e.present_uint32(5, registration)
+    e.present_uint32(6, p.signed_id)
+    let wrapped: Vec<u8> = [0x33]
+    for b in e.view_of() { wrapped.push(b) }
+    Sealed { kind: .PreKey, bytes: wrapped }
+}
+
+pub fn PreKeyEnvelope.parse(data: [u8]) -> PreKeyEnvelope fails { SignalError } {
+    if data.is_empty() || (data[0] >> 4) != 3 { fail SignalError.BadMessage }
+    let body = data[1..data.len()]
+    let registration: u32 = 0
+    let prekey_id: Option<u32> = .None
+    let signed_id: u32 = 0
+    let base: Vec<u8> = []
+    let identity: Vec<u8> = []
+    let message: Vec<u8> = []
+    try {
+        let r = proto.Reader.new(body, proto.Options {})?
+        while r.next(body)? is .Some(f) {
+            match f.number().to_u64() {
+                1 => prekey_id = .Some(r.uint32(body, f)?)
+                2 => base = r.bytes(body, f)?
+                3 => identity = r.bytes(body, f)?
+                4 => message = r.bytes(body, f)?
+                5 => registration = r.uint32(body, f)?
+                6 => signed_id = r.uint32(body, f)?
+                _ => {}
+            }
+        }
+    } catch {
+        proto.Error { .. } => fail SignalError.BadMessage
+    }
+    PreKeyEnvelope {
+        registration
+        prekey_id
+        signed_id
+        base: read_signal_key(base.view_of())?
+        identity: read_signal_key(identity.view_of())?
+        message
+    }
+}
+
+priv fn Parsed.read(data: [u8]) -> Parsed fails { SignalError } {
+    if data.len() < 9 || (data[0] >> 4) != 3 { fail SignalError.BadMessage }
+    let body = data[1..data.len() - 8]
+    let ratchet: Vec<u8> = []
+    let counter: u32 = 0
+    let sealed: Vec<u8> = []
+    try {
+        let r = proto.Reader.new(body, proto.Options {})?
+        while r.next(body)? is .Some(f) {
+            match f.number().to_u64() {
+                1 => ratchet = r.bytes(body, f)?
+                2 => counter = r.uint32(body, f)?
+                4 => sealed = r.bytes(body, f)?
+                _ => {}
+            }
+        }
+    } catch {
+        proto.Error { .. } => fail SignalError.BadMessage
+    }
+    Parsed { ratchet: read_signal_key(ratchet.view_of())?, counter, body: sealed }
+}
+
+priv fn Session.turn_ratchet(mut s: Session, theirs: [u8; 32], fresh: Pair) fails { SignalError } {
+    let (root, receiving) = derive_pair(s.root, agree(s.ratchet.secret, theirs)?, "WhisperRatchet")
+    let (next_root, sending) = derive_pair(root, agree(fresh.secret, theirs)?, "WhisperRatchet")
+    s.receivers.push(ReceiverChain { ratchet: theirs, key: receiving, index: 0, skipped: [] })
+    if s.receivers.len() > CHAINS_KEPT { s.receivers = s.receivers[1..s.receivers.len()].to_vec() }
+    s.root = next_root
+    s.previous_counter = if s.index > 0 { s.index - 1 } else { 0 }
+    s.ratchet = fresh.clone()
+    s.chain = sending
+    s.index = 0
+}
+
+priv fn ReceiverChain.seed_for(mut c: ReceiverChain, counter: u32) -> [u8; 32] fails { SignalError } {
+    if counter < c.index {
+        for i in 0..c.skipped.len() {
+            if c.skipped[i].index == counter {
+                let seed = c.skipped[i].seed
+                let _ = try c.skipped.remove(i)
+                return seed
+            }
+        }
+        fail SignalError.Duplicate
+    }
+    if counter - c.index > SKIP_MAX { fail SignalError.TooFarAhead }
+    while c.index < counter {
+        c.skipped.push(SkippedKey { index: c.index, seed: chain_seed(c.key) })
+        if c.skipped.len() > SKIPPED_KEPT { c.skipped = c.skipped[1..c.skipped.len()].to_vec() }
+        c.key = chain_next(c.key)
+        c.index += 1
+    }
+    let seed = chain_seed(c.key)
+    c.key = chain_next(c.key)
+    c.index += 1
+    seed
+}
+
+pub fn Session.decrypt(mut s: Session, data: [u8], fresh: Pair) -> Vec<u8> fails { SignalError } {
+    let m = Parsed.read(data)?
+    let at = s.receivers.find_index({ c => c.ratchet == m.ratchet })
+    if at is .None { s.turn_ratchet(m.ratchet, fresh)? }
+    let slot = at ?? s.receivers.len() - 1
+    let seed = s.receivers[slot].seed_for(m.counter)?
+    let keys = message_keys(seed)
+    let mac = message_mac(keys[32..64], s.remote_identity, s.local_identity, data[0..data.len() - 8])
+    if !std.crypto.ct_eq(mac[0..8], data[data.len() - 8..data.len()]) { fail SignalError.BadMac }
+    let plain = cbc_decrypt(keys[0..32], keys[64..80], m.body.view_of()) ?? fail SignalError.BadMessage
+    s.pending = .None
+    plain
+}
+
+pub fn SessionRecord.new() -> SessionRecord { SessionRecord { states: [] } }
+
+pub fn SessionRecord.adopt(mut r: SessionRecord, move s: Session) {
+    r.states.insert(0, move s) ?? ()
+    r.states.truncate(SESSIONS_KEPT)
+}
+
+pub fn SessionRecord.has_base(r: SessionRecord, base: [u8; 32]) -> bool {
+    r.states.find_index({ s => s.base == base }) is .Some(_)
+}
+
+pub fn SessionRecord.encrypt(mut r: SessionRecord, registration: u32, plain: [u8]) -> Sealed fails { SignalError } {
+    if r.states.is_empty() { fail SignalError.NoSession }
+    r.states[0].encrypt(registration, plain)?
+}
+
+pub fn SessionRecord.decrypt(mut r: SessionRecord, data: [u8], fresh: Pair) -> Vec<u8> fails { SignalError } {
+    if r.states.is_empty() { fail SignalError.NoSession }
+    let first: Option<SignalError> = .None
+    for i in 0..r.states.len() {
+        let trial = r.states[i].clone()
+        match try trial.decrypt(data, fresh) {
+            .Ok(plain) => {
+                let _ = try r.states.remove(i)
+                r.states.insert(0, move trial) ?? ()
+                return plain
+            }
+            .Err(e) => {
+                if e is .Duplicate { fail SignalError.Duplicate }
+                if first is .None { first = .Some(e) }
+            }
+        }
+    }
+    fail first ?? SignalError.NoSession
+}
+
+pub struct SenderKey {
+    pub id: u32
+    pub chain: ReceiverChain
+    pub signing_secret: Vec<u8>
+}
+
+pub struct SenderKeyRecord { pub keys: Vec<SenderKey> }
+
+pub fn SenderKeyRecord.new() -> SenderKeyRecord { SenderKeyRecord { keys: [] } }
+
+pub fn SenderKeyRecord.create(id: u32, chain: [u8; 32], signing: Pair) -> SenderKeyRecord {
+    SenderKeyRecord { keys: [SenderKey {
+        id
+        chain: ReceiverChain { ratchet: signing.public, key: chain, index: 0, skipped: [] }
+        signing_secret: signing.secret.to_vec()
+    }] }
+}
+
+pub fn SenderKeyRecord.distribution(r: SenderKeyRecord) -> Vec<u8> fails { SignalError } {
+    if r.keys.is_empty() { fail SignalError.NoSenderKey }
+    let w = proto.Writer.new()
+    w.present_uint32(1, r.keys[0].id)
+    w.present_uint32(2, r.keys[0].chain.index)
+    w.bytes(3, r.keys[0].chain.key)
+    w.bytes(4, signal_key(r.keys[0].chain.ratchet).view_of())
+    let out: Vec<u8> = [0x33]
+    for b in w.view_of() { out.push(b) }
+    out
+}
+
+pub fn SenderKeyRecord.learn(mut r: SenderKeyRecord, data: [u8]) fails { SignalError } {
+    if data.is_empty() || (data[0] >> 4) != 3 { fail SignalError.BadMessage }
+    let body = data[1..data.len()]
+    let id: u32 = 0
+    let index: u32 = 0
+    let chain: Vec<u8> = []
+    let signing: Vec<u8> = []
+    try {
+        let reader = proto.Reader.new(body, proto.Options {})?
+        while reader.next(body)? is .Some(f) {
+            match f.number().to_u64() {
+                1 => id = reader.uint32(body, f)?
+                2 => index = reader.uint32(body, f)?
+                3 => chain = reader.bytes(body, f)?
+                4 => signing = reader.bytes(body, f)?
+                _ => {}
+            }
+        }
+    } catch {
+        proto.Error { .. } => fail SignalError.BadMessage
+    }
+    let key = to_key32(chain.view_of()) ?? fail SignalError.BadMessage
+    let public = read_signal_key(signing.view_of())?
+    if r.keys.find_index({ k => k.id == id && k.chain.ratchet == public }) is .Some(_) { return }
+    r.keys.insert(0, SenderKey { id, chain: ReceiverChain { ratchet: public, key, index, skipped: [] }, signing_secret: [] }) ?? ()
+    r.keys.truncate(SENDER_KEYS_KEPT)
+}
+
+priv fn group_keys(seed: [u8; 32]) -> [u8; 48] {
+    let zero: [u8; 32] = [0; 32]
+    let prk = std.crypto.hkdf_sha256_extract(zero, seed)
+    let okm: [u8; 48] = [0; 48]
+    std.crypto.hkdf_sha256_expand_into(prk, "WhisperGroup", mut okm) ?? ()
+    okm
+}
+
+pub fn SenderKeyRecord.encrypt(mut r: SenderKeyRecord, plain: [u8], entropy: [u8; 64]) -> Vec<u8> fails { SignalError } {
+    if r.keys.is_empty() { fail SignalError.NoSenderKey }
+    let secret = to_key32(r.keys[0].signing_secret.view_of()) ?? fail SignalError.NoSenderKey
+    let index = r.keys[0].chain.index
+    let keys = group_keys(r.keys[0].chain.seed_for(index)?)
+    let body = cbc_encrypt(keys[16..48], keys[0..16], plain) ?? fail SignalError.BadMessage
+    let w = proto.Writer.new()
+    w.present_uint32(1, r.keys[0].id)
+    w.present_uint32(2, index)
+    w.bytes(3, body.view_of())
+    let out: Vec<u8> = [0x33]
+    for b in w.view_of() { out.push(b) }
+    let signature = xeddsa_sign(secret, out.view_of(), entropy)
+    for b in signature { out.push(b) }
+    out
+}
+
+pub fn SenderKeyRecord.decrypt(mut r: SenderKeyRecord, data: [u8]) -> Vec<u8> fails { SignalError } {
+    if data.len() < 66 || (data[0] >> 4) != 3 { fail SignalError.BadMessage }
+    let signed = data[0..data.len() - 64]
+    let body = signed[1..signed.len()]
+    let id: u32 = 0
+    let index: u32 = 0
+    let sealed: Vec<u8> = []
+    try {
+        let reader = proto.Reader.new(body, proto.Options {})?
+        while reader.next(body)? is .Some(f) {
+            match f.number().to_u64() {
+                1 => id = reader.uint32(body, f)?
+                2 => index = reader.uint32(body, f)?
+                3 => sealed = reader.bytes(body, f)?
+                _ => {}
+            }
+        }
+    } catch {
+        proto.Error { .. } => fail SignalError.BadMessage
+    }
+    let known = false
+    for i in 0..r.keys.len() {
+        if r.keys[i].id != id { continue }
+        known = true
+        if !xeddsa_verify(r.keys[i].chain.ratchet, signed, data[data.len() - 64..data.len()]) { continue }
+        let trial = r.keys[i].chain.clone()
+        let keys = group_keys(trial.seed_for(index)?)
+        let plain = cbc_decrypt(keys[16..48], keys[0..16], sealed.view_of()) ?? fail SignalError.BadMessage
+        r.keys[i].chain = trial
+        return plain
+    }
+    if known { fail SignalError.BadSignature }
+    fail SignalError.NoSenderKey
+}

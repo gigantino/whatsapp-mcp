@@ -1,0 +1,394 @@
+namespace wamcp
+
+@derive(Eq, Show)
+pub enum WireError { Truncated, BadToken, BadNode, BadText, BadCompression, TooDeep }
+
+@derive(Eq, Show)
+pub enum Attr { Text(str), Address(Jid) }
+
+pub enum Content { Empty, Bytes(Vec<u8>), Children(Vec<Node>) }
+
+pub struct Node {
+    pub tag: str
+    pub attrs: Vec<(str, Attr)>
+    pub content: Content
+}
+
+pub fn Node.new(tag: str) -> Node { Node { tag: tag.clone(), attrs: [], content: .Empty } }
+
+pub fn Node.text(move n: Node, key: str, value: str) -> Node {
+    if !value.is_empty() { n.attrs.push((key.clone(), Attr.Text(value.clone()))) }
+    n
+}
+
+pub fn Node.jid(move n: Node, key: str, value: Jid) -> Node {
+    if !value.is_empty() { n.attrs.push((key.clone(), Attr.Address(value.clone()))) }
+    n
+}
+
+pub fn Node.with_bytes(move n: Node, move data: Vec<u8>) -> Node {
+    n.content = .Bytes(move data)
+    n
+}
+
+pub fn Node.with_children(move n: Node, move nodes: Vec<Node>) -> Node {
+    n.content = .Children(move nodes)
+    n
+}
+
+pub fn Node.attr(n: Node, key: str) -> str {
+    for a in n.attrs {
+        if a.0 == key {
+            return match a.1 {
+                .Text(t) => t.clone()
+                .Address(j) => j.to_text()
+            }
+        }
+    }
+    ""
+}
+
+pub fn Node.address(n: Node, key: str) -> Jid {
+    for a in n.attrs {
+        if a.0 == key {
+            return match a.1 {
+                .Text(t) => Jid.parse(t)
+                .Address(j) => j.clone()
+            }
+        }
+    }
+    Jid.new("", "")
+}
+
+pub fn Node.number(n: Node, key: str) -> u64 { std.num.parse_u64(n.attr(key)) ?? 0 }
+
+pub fn Node.children(n: Node) -> Vec<Node> {
+    match n.content {
+        .Children(nodes) => nodes.clone()
+        _ => []
+    }
+}
+
+pub fn Node.child(n: Node, tag: str) -> Option<Node> {
+    if n.content is .Children(nodes) {
+        for c in nodes {
+            if c.tag == tag { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Node.bytes(n: Node) -> Vec<u8> {
+    match n.content {
+        .Bytes(data) => data.clone()
+        _ => []
+    }
+}
+
+pub fn Node.child_bytes(n: Node, tag: str) -> Vec<u8> {
+    match n.child(tag) {
+        .Some(c) => c.bytes()
+        .None => []
+    }
+}
+
+priv const TAG_DICTIONARY: u8 = 236
+priv const TAG_INTEROP: u8 = 245
+priv const TAG_MESSENGER: u8 = 246
+priv const TAG_DEVICE: u8 = 247
+priv const TAG_LIST8: u8 = 248
+priv const TAG_LIST16: u8 = 249
+priv const TAG_PAIR: u8 = 250
+priv const TAG_HEX: u8 = 251
+priv const TAG_BINARY8: u8 = 252
+priv const TAG_BINARY20: u8 = 253
+priv const TAG_BINARY32: u8 = 254
+priv const TAG_NIBBLE: u8 = 255
+priv const PACKED_MAX: u64 = 127
+priv const DEPTH_MAX: u64 = 64
+
+priv fn put_length(mut out: std.bytes.Bytes, len: u64) {
+    if len < 256 {
+        out.push_byte(TAG_BINARY8)
+        out.push_byte(len.to_u8())
+    } else if len < 1_048_576 {
+        out.push_byte(TAG_BINARY20)
+        out.push_u24_be(len.to_u32())
+    } else {
+        out.push_byte(TAG_BINARY32)
+        out.push_u32_be(len.to_u32())
+    }
+}
+
+priv fn put_list(mut out: std.bytes.Bytes, len: u64) {
+    if len == 0 {
+        out.push_byte(0)
+    } else if len < 256 {
+        out.push_byte(TAG_LIST8)
+        out.push_byte(len.to_u8())
+    } else {
+        out.push_byte(TAG_LIST16)
+        out.push_u16_be(len.to_u16())
+    }
+}
+
+priv fn pack_digit(c: u8, hex: bool) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if hex && c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    if !hex && c == '-' { return .Some(10) }
+    if !hex && c == '.' { return .Some(11) }
+    .None
+}
+
+priv fn can_pack(text: str, hex: bool) -> bool {
+    if text.len() > PACKED_MAX { return false }
+    for i in 0..text.len() {
+        if pack_digit(text.byte(i), hex) is .None { return false }
+    }
+    true
+}
+
+priv fn put_packed(mut out: std.bytes.Bytes, text: str, hex: bool) {
+    out.push_byte(if hex { TAG_HEX } else { TAG_NIBBLE })
+    let odd = text.len() % 2 == 1
+    out.push_byte(((text.len() + 1) / 2).to_u8() | (if odd { 128u8 } else { 0u8 }))
+    let i: u64 = 0
+    while i < text.len() {
+        let high = pack_digit(text.byte(i), hex) ?? 15
+        let low = if i + 1 < text.len() { pack_digit(text.byte(i + 1), hex) ?? 15 } else { 15 }
+        out.push_byte((high << 4) | low)
+        i += 2
+    }
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str, tokens: TokenIndex) {
+    if tokens.find(text) is .Some(code) {
+        if code < 256 {
+            out.push_byte(code.to_u8())
+        } else {
+            let at = code - 256
+            out.push_byte(TAG_DICTIONARY + (at / 256).to_u8())
+            out.push_byte((at % 256).to_u8())
+        }
+    } else if can_pack(text, false) {
+        put_packed(mut out, text, false)
+    } else if can_pack(text, true) {
+        put_packed(mut out, text, true)
+    } else {
+        put_length(mut out, text.len())
+        out.push_str(text)
+    }
+}
+
+priv fn put_jid(mut out: std.bytes.Bytes, j: Jid, tokens: TokenIndex) {
+    let personal = j.server == USER_SERVER || j.server == LID_SERVER
+    if (personal && j.device > 0) || j.server == HOSTED_SERVER || j.server == HOSTED_LID_SERVER {
+        out.push_byte(TAG_DEVICE)
+        out.push_byte(j.domain())
+        out.push_byte(j.device.to_u8())
+        put_text(mut out, j.user, tokens)
+        return
+    }
+    out.push_byte(TAG_PAIR)
+    if j.user.is_empty() { out.push_byte(0) } else { put_text(mut out, j.user, tokens) }
+    put_text(mut out, j.server, tokens)
+}
+
+priv fn put_node(mut out: std.bytes.Bytes, n: Node, tokens: TokenIndex) {
+    let extra: u64 = if n.content is .Empty { 1 } else { 2 }
+    put_list(mut out, n.attrs.len() * 2 + extra)
+    put_text(mut out, n.tag, tokens)
+    for a in n.attrs {
+        put_text(mut out, a.0, tokens)
+        match a.1 {
+            .Text(t) => put_text(mut out, t, tokens)
+            .Address(j) => put_jid(mut out, j, tokens)
+        }
+    }
+    match n.content {
+        .Empty => {}
+        .Bytes(data) => {
+            put_length(mut out, data.len())
+            out.push_bytes(data.view_of())
+        }
+        .Children(nodes) => {
+            put_list(mut out, nodes.len())
+            for c in nodes { put_node(mut out, c, tokens) }
+        }
+    }
+}
+
+pub fn encode_node(n: Node, tokens: TokenIndex) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    put_node(mut out, n, tokens)
+    out.into_vec()
+}
+
+priv fn next_u8(mut r: std.bytes.Reader) -> u8 fails { WireError } {
+    match r.u8() {
+        .Some(b) => b
+        .None => fail WireError.Truncated
+    }
+}
+
+priv fn next_int(mut r: std.bytes.Reader, count: u64) -> u64 fails { WireError } {
+    let value: u64 = 0
+    for _ in 0..count { value = (value << 8) | next_u8(mut r)?.to_u64() }
+    value
+}
+
+priv fn next_raw(mut r: std.bytes.Reader, count: u64) -> Vec<u8> fails { WireError } {
+    match r.take(count) {
+        .Some(data) => data.to_vec()
+        .None => fail WireError.Truncated
+    }
+}
+
+priv fn next_packed(mut r: std.bytes.Reader, hex: bool) -> str fails { WireError } {
+    let head = next_u8(mut r)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0..(head & 127).to_u64() {
+        let pair = next_u8(mut r)?
+        for digit in [pair >> 4, pair & 15] {
+            out.push_byte(if digit < 10 {
+                '0' + digit
+            } else if hex {
+                'A' + digit - 10
+            } else {
+                match digit {
+                    10 => '-'
+                    11 => '.'
+                    12 => ':'
+                    15 => 0
+                    _ => fail WireError.BadToken
+                }
+            })
+        }
+    }
+    let len = out.len()
+    if head >= 128 {
+        if len == 0 { fail WireError.BadToken }
+        len -= 1
+    }
+    out.to_str_range(0, len) ?? fail WireError.BadText
+}
+
+priv fn next_payload(mut r: std.bytes.Reader, tag: u8) -> Vec<u8> fails { WireError } {
+    let len = match tag {
+        TAG_BINARY8 => next_int(mut r, 1)?
+        TAG_BINARY20 => next_int(mut r, 3)? & 0xfffff
+        _ => next_int(mut r, 4)?
+    }
+    next_raw(mut r, len)?
+}
+
+priv fn next_attr(mut r: std.bytes.Reader, tag: u8) -> Attr fails { WireError } {
+    match tag {
+        0 => Attr.Text("")
+        TAG_BINARY8 | TAG_BINARY20 | TAG_BINARY32 => {
+            let raw = next_payload(mut r, tag)?
+            Attr.Text(std.text.from_utf8(raw) ?? fail WireError.BadText)
+        }
+        TAG_HEX => Attr.Text(next_packed(mut r, true)?)
+        TAG_NIBBLE => Attr.Text(next_packed(mut r, false)?)
+        TAG_PAIR => {
+            let user = next_text(mut r)?
+            let server = next_text(mut r)?
+            Attr.Address(Jid.new(user, server))
+        }
+        TAG_DEVICE => {
+            let domain = next_u8(mut r)?
+            let device = next_u8(mut r)?
+            let user = next_text(mut r)?
+            Attr.Address(Jid.from_domain(user, domain, device))
+        }
+        TAG_MESSENGER => {
+            let user = next_text(mut r)?
+            let device = next_int(mut r, 2)?.to_u16()
+            let server = next_text(mut r)?
+            Attr.Address(Jid { user, server, device })
+        }
+        TAG_INTEROP => {
+            let user = next_text(mut r)?
+            let device = next_int(mut r, 2)?.to_u16()
+            let _ = next_int(mut r, 2)?
+            let server = next_text(mut r)?
+            Attr.Address(Jid { user, server, device })
+        }
+        _ if tag >= TAG_DICTIONARY && tag < TAG_DICTIONARY + 4 => {
+            let at = (tag - TAG_DICTIONARY).to_u64() * 256 + next_u8(mut r)?.to_u64()
+            Attr.Text(double_token(at) ?? fail WireError.BadToken)
+        }
+        _ => Attr.Text(single_token(tag.to_u64()) ?? fail WireError.BadToken)
+    }
+}
+
+priv fn next_text(mut r: std.bytes.Reader) -> str fails { WireError } {
+    let tag = next_u8(mut r)?
+    match next_attr(mut r, tag)? {
+        .Text(t) => t.clone()
+        .Address(_) => fail WireError.BadToken
+    }
+}
+
+priv fn next_list(mut r: std.bytes.Reader, tag: u8) -> u64 fails { WireError } {
+    match tag {
+        0 => 0
+        TAG_LIST8 => next_int(mut r, 1)?
+        TAG_LIST16 => next_int(mut r, 2)?
+        _ => fail WireError.BadNode
+    }
+}
+
+priv fn next_node(mut r: std.bytes.Reader, depth: u64) -> Node fails { WireError } {
+    if depth > DEPTH_MAX { fail WireError.TooDeep }
+    let head = next_u8(mut r)?
+    let size = next_list(mut r, head)?
+    if size == 0 { fail WireError.BadNode }
+    let tag = next_text(mut r)?
+    if tag.is_empty() { fail WireError.BadNode }
+    let attrs: Vec<(str, Attr)> = []
+    for _ in 0..(size - 1) / 2 {
+        let key = next_text(mut r)?
+        let kind = next_u8(mut r)?
+        attrs.push((key, next_attr(mut r, kind)?))
+    }
+    if size % 2 == 1 { return Node { tag, attrs, content: .Empty } }
+    let kind = next_u8(mut r)?
+    let content: Content = match kind {
+        0 => Content.Empty
+        TAG_LIST8 | TAG_LIST16 => {
+            let count = next_list(mut r, kind)?
+            let nodes: Vec<Node> = []
+            for _ in 0..count { nodes.push(next_node(mut r, depth + 1)?) }
+            Content.Children(move nodes)
+        }
+        TAG_BINARY8 | TAG_BINARY20 | TAG_BINARY32 => Content.Bytes(next_payload(mut r, kind)?)
+        _ => match next_attr(mut r, kind)? {
+            .Text(t) => Content.Bytes(std.bytes.of_str(t))
+            .Address(j) => Content.Bytes(std.bytes.of_str(j.to_text()))
+        }
+    }
+    Node { tag, attrs, content }
+}
+
+pub fn decode_node(frame: [u8]) -> Node fails { WireError } {
+    if frame.is_empty() { fail WireError.Truncated }
+    let body = frame[1..frame.len()]
+    if (frame[0] & 2) == 0 {
+        let r = std.bytes.Reader.new(body)
+        return next_node(mut r, 0)?
+    }
+    let plain = inflate_zlib(body)?
+    let r = std.bytes.Reader.new(plain.view_of())
+    next_node(mut r, 0)?
+}
+
+pub const INFLATE_MAX: u64 = 268_435_456
+
+pub fn inflate_zlib(data: [u8]) -> Vec<u8> fails { WireError } {
+    let out: Vec<u8> = []
+    try { let _ = std.compress.deflate.inflate_zlib_into(data, std.compress.deflate.Options { max_out: INFLATE_MAX }, mut out)? } catch { _ => fail WireError.BadCompression }
+    out
+}

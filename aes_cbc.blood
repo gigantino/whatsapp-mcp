@@ -1,0 +1,174 @@
+namespace wamcp
+
+@derive(Eq, Show)
+pub enum CbcError { BadKey, BadLength, BadPadding }
+
+priv const AES_SBOX: [u8; 256] = [
+    99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118,
+    202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192,
+    183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21,
+    4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117,
+    9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132,
+    83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207,
+    208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168,
+    81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210,
+    205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115,
+    96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219,
+    224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121,
+    231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8,
+    186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138,
+    112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158,
+    225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223,
+    140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22,
+]
+
+priv const AES_INV_SBOX: [u8; 256] = [
+    82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
+    124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
+    84, 123, 148, 50, 166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78,
+    8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109, 139, 209, 37,
+    114, 248, 246, 100, 134, 104, 152, 22, 212, 164, 92, 204, 93, 101, 182, 146,
+    108, 112, 72, 80, 253, 237, 185, 218, 94, 21, 70, 87, 167, 141, 157, 132,
+    144, 216, 171, 0, 140, 188, 211, 10, 247, 228, 88, 5, 184, 179, 69, 6,
+    208, 44, 30, 143, 202, 63, 15, 2, 193, 175, 189, 3, 1, 19, 138, 107,
+    58, 145, 17, 65, 79, 103, 220, 234, 151, 242, 207, 206, 240, 180, 230, 115,
+    150, 172, 116, 34, 231, 173, 53, 133, 226, 249, 55, 232, 28, 117, 223, 110,
+    71, 241, 26, 113, 29, 41, 197, 137, 111, 183, 98, 14, 170, 24, 190, 27,
+    252, 86, 62, 75, 198, 210, 121, 32, 154, 219, 192, 254, 120, 205, 90, 244,
+    31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95,
+    96, 81, 127, 169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239,
+    160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
+    23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125,
+]
+
+priv struct AesKey {
+    words: [u8; 240]
+}
+
+priv fn double(x: u8) -> u8 {
+    let carry: u8 = if (x & 0x80) != 0 { 0x1b } else { 0 }
+    ((x & 0x7f) << 1) ^ carry
+}
+
+priv fn AesKey.expand(key: [u8]) -> AesKey fails { CbcError } {
+    if key.len() != 32 { fail CbcError.BadKey }
+    let w: [u8; 240] = [0; 240]
+    for i in 0..32 { w[i] = key[i] }
+    let rcon: u8 = 1
+    for i in 8..60 {
+        let t: [u8; 4] = [w[i * 4 - 4], w[i * 4 - 3], w[i * 4 - 2], w[i * 4 - 1]]
+        if i % 8 == 0 {
+            t = [AES_SBOX[t[1].to_u64()] ^ rcon, AES_SBOX[t[2].to_u64()], AES_SBOX[t[3].to_u64()], AES_SBOX[t[0].to_u64()]]
+            rcon = double(rcon)
+        } else if i % 8 == 4 {
+            t = [AES_SBOX[t[0].to_u64()], AES_SBOX[t[1].to_u64()], AES_SBOX[t[2].to_u64()], AES_SBOX[t[3].to_u64()]]
+        }
+        for j in 0..4 { w[i * 4 + j] = w[(i - 8) * 4 + j] ^ t[j] }
+    }
+    AesKey { words: w }
+}
+
+priv fn AesKey.add(k: AesKey, mut s: [u8; 16], round: u64) {
+    for i in 0..16 { s[i] = s[i] ^ k.words[round * 16 + i] }
+}
+
+priv fn AesKey.encrypt(k: AesKey, mut s: [u8; 16]) {
+    k.add(mut s, 0)
+    for round in 1..=14 {
+        let t: [u8; 16] = [0; 16]
+        for i in 0..16 { t[i] = AES_SBOX[s[(i + (i % 4) * 4) % 16].to_u64()] }
+        if round < 14 {
+            for c in 0..4 {
+                let a = t[c * 4]
+                let b = t[c * 4 + 1]
+                let d = t[c * 4 + 2]
+                let e = t[c * 4 + 3]
+                let all = a ^ b ^ d ^ e
+                s[c * 4] = a ^ all ^ double(a ^ b)
+                s[c * 4 + 1] = b ^ all ^ double(b ^ d)
+                s[c * 4 + 2] = d ^ all ^ double(d ^ e)
+                s[c * 4 + 3] = e ^ all ^ double(e ^ a)
+            }
+        } else {
+            s = t
+        }
+        k.add(mut s, round)
+    }
+}
+
+priv fn AesKey.decrypt(k: AesKey, mut s: [u8; 16]) {
+    k.add(mut s, 14)
+    for step in 1..=14 {
+        let round: u64 = 14 - step
+        let t: [u8; 16] = [0; 16]
+        for i in 0..16 { t[(i + (i % 4) * 4) % 16] = AES_INV_SBOX[s[i].to_u64()] }
+        k.add(mut t, round)
+        if round > 0 {
+            for c in 0..4 {
+                let a = t[c * 4]
+                let b = t[c * 4 + 1]
+                let d = t[c * 4 + 2]
+                let e = t[c * 4 + 3]
+                let u = double(double(a ^ d))
+                let v = double(double(b ^ e))
+                let a2 = a ^ u
+                let b2 = b ^ v
+                let d2 = d ^ u
+                let e2 = e ^ v
+                let all = a2 ^ b2 ^ d2 ^ e2
+                s[c * 4] = a2 ^ all ^ double(a2 ^ b2)
+                s[c * 4 + 1] = b2 ^ all ^ double(b2 ^ d2)
+                s[c * 4 + 2] = d2 ^ all ^ double(d2 ^ e2)
+                s[c * 4 + 3] = e2 ^ all ^ double(e2 ^ a2)
+            }
+        } else {
+            s = t
+        }
+    }
+}
+
+pub fn cbc_encrypt(key: [u8], iv: [u8], plain: [u8]) -> Vec<u8> fails { CbcError } {
+    if iv.len() != 16 { fail CbcError.BadLength }
+    let k = AesKey.expand(key)?
+    let pad: u64 = 16 - plain.len() % 16
+    let total = plain.len() + pad
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let block: [u8; 16] = [0; 16]
+    for i in 0..16 { block[i] = iv[i] }
+    let at: u64 = 0
+    while at < total {
+        for i in 0..16 {
+            let p = if at + i < plain.len() { plain[at + i] } else { pad.to_u8() }
+            block[i] = block[i] ^ p
+        }
+        k.encrypt(mut block)
+        for i in 0..16 { out.push(block[i]) }
+        at += 16
+    }
+    out
+}
+
+pub fn cbc_decrypt(key: [u8], iv: [u8], sealed: [u8]) -> Vec<u8> fails { CbcError } {
+    if iv.len() != 16 || sealed.is_empty() || sealed.len() % 16 != 0 { fail CbcError.BadLength }
+    let k = AesKey.expand(key)?
+    let out: Vec<u8> = Vec.with_capacity(sealed.len())
+    let previous: [u8; 16] = [0; 16]
+    for i in 0..16 { previous[i] = iv[i] }
+    let at: u64 = 0
+    while at < sealed.len() {
+        let block: [u8; 16] = [0; 16]
+        for i in 0..16 { block[i] = sealed[at + i] }
+        let next = block
+        k.decrypt(mut block)
+        for i in 0..16 { out.push(block[i] ^ previous[i]) }
+        previous = next
+        at += 16
+    }
+    let pad = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > 16 { fail CbcError.BadPadding }
+    for i in (out.len() - pad)..out.len() {
+        if out[i].to_u64() != pad { fail CbcError.BadPadding }
+    }
+    out.truncate(out.len() - pad)
+    out
+}

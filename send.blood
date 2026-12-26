@@ -1,0 +1,298 @@
+namespace wamcp
+
+const TOKEN_WEEK: i64 = 604_800
+
+priv fn padded(message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let n = std.sys.Random.bytes(1)?[0] & 15
+    if n == 0 { n = 15 }
+    let out = message.to_vec()
+    for _ in 0..n { out.push(n) }
+    out
+}
+
+pub fn read_bundle(node: Node) -> Option<Bundle> {
+    let keys = node.child("keys") ?? node.clone()
+    let signed = keys.child("skey") ?? return .None
+    let identity = to_key32(keys.child_bytes("identity").view_of()) ?? return .None
+    let signed_key = to_key32(signed.child_bytes("value").view_of()) ?? return .None
+    let bundle = Bundle {
+        registration: be_number(node.child_bytes("registration").view_of())
+        identity
+        signed_id: be_number(signed.child_bytes("id").view_of())
+        signed_key
+        signature: signed.child_bytes("signature")
+        prekey_id: .None
+        prekey: [0u8; 32]
+    }
+    if keys.child("key") is .Some(k) {
+        if (try to_key32(k.child_bytes("value").view_of())) is .Ok(public) {
+            bundle.prekey = public
+            bundle.prekey_id = .Some(be_number(k.child_bytes("id").view_of()))
+        }
+    }
+    .Some(bundle)
+}
+
+pub fn participant_hash(devices: Vec<Jid>) -> str {
+    let names: Vec<str> = []
+    for d in devices { names.push("${d.user}.0:${d.device}@${d.server}") }
+    names.sort()
+    let h = std.crypto.Sha256.new()
+    for n in names { h.update(std.bytes.of_str(n)) }
+    let digest = h.finish()
+    "2:${std.enc.base64_str(digest[0..6], .StandardNoPad)}"
+}
+
+priv fn Client.usync(mut c: Client, context: str, move query: Node, move users: Vec<Node>) -> Vec<Node> needs { Online } fails { LinkError } {
+    let sid = c.next_id()
+    let body = Node.new("usync").text("sid", sid).text("mode", "query").text("last", "true").text("index", "0").text("context", context)
+        .with_children([Node.new("query").with_children([query]), Node.new("list").with_children(users)])
+    let reply = c.ask("usync", "get", Jid.server_only(), [body])?
+    let list = (reply.child("usync") ?? fail LinkError.Refused("no usync answer")).child("list") ?? fail LinkError.Refused("no usync list")
+    list.children()
+}
+
+priv fn Client.devices_of(mut c: Client, users: Vec<Jid>, hosted: bool) -> Vec<Jid> needs { Online } fails { LinkError } {
+    let asked: Vec<Node> = []
+    for u in users { asked.push(Node.new("user").jid("jid", u.bare())) }
+    let out: Vec<Jid> = []
+    for user in c.usync("message", Node.new("devices").text("version", "2"), asked)? {
+        let who = user.address("jid")
+        let list = (user.child("devices") ?? continue).child("device-list") ?? continue
+        for d in list.children() {
+            if d.tag != "device" { continue }
+            let device = (d.number("id") & 0xffff).to_u16()
+            if d.attr("is_hosted") == "true" {
+                if hosted { out.push(Jid { device, ..Jid.new(who.user, if who.server == LID_SERVER { HOSTED_LID_SERVER } else { HOSTED_SERVER }) }) }
+            } else {
+                out.push(Jid { device, ..who.bare() })
+            }
+        }
+    }
+    out
+}
+
+pub fn Client.find_number(mut c: Client, mut db: bsqlite.Database, number: str) -> Option<Jid> needs { Online } fails { LinkError, bsqlite.Error } {
+    let asked = Node.new("user").with_children([Node.new("contact").with_bytes(std.bytes.of_str("+$number@c.us"))])
+    let users = c.usync("interactive", Node.new("contact").text("addressing_mode", "lid"), [asked])?
+    for u in users {
+        if (u.child("contact") ?? continue).attr("type") != "in" { continue }
+        let jid = u.address("jid")
+        let pn = u.address("pn_jid")
+        learn_lid(mut db, pn, jid)?
+        return .Some(if jid.user.is_empty() { pn } else { jid })
+    }
+    .None
+}
+
+priv fn Client.fetch_bundles(mut c: Client, devices: Vec<Jid>) -> Map<str, Bundle> needs { Online } fails { LinkError } {
+    let out = Map.new<str, Bundle>()
+    if devices.is_empty() { return out }
+    let asked: Vec<Node> = []
+    for d in devices { asked.push(Node.new("user").jid("jid", d).text("reason", "identity")) }
+    let reply = c.ask("encrypt", "get", Jid.server_only(), [Node.new("key").with_children(asked)])?
+    for user in (reply.child("list") ?? return out).children() {
+        if read_bundle(user) is .Some(b) { out.insert(user.address("jid").to_text(), b) }
+    }
+    out
+}
+
+priv fn Client.seal_for(c: Client, mut db: bsqlite.Database, address: str, bundle: Option<Bundle>, message: [u8]) -> Option<Node> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.os.Errno } {
+    let record = load_session(mut db, address)?
+    if bundle is .Some(b) {
+        let made = try Session.initiate(c.account.identity, b, fresh_pair()?, fresh_pair()?)
+        if made is .Ok(s) { record.adopt(s.clone()) } else { return .None }
+    }
+    let sealed = record.encrypt(c.account.registration, padded(message)?.view_of()) ?? return .None
+    save_session(mut db, address, record)?
+    let kind = if sealed.kind is .PreKey { "pkmsg" } else { "msg" }
+    .Some(Node.new("enc").text("v", "2").text("type", kind).with_bytes(sealed.bytes.clone()))
+}
+
+priv fn Client.seal_for_all(mut c: Client, mut db: bsqlite.Database, devices: Vec<Jid>, message: [u8], own_message: [u8], quiet: bool) -> (Vec<Node>, bool) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let fresh: Vec<Jid> = []
+    for d in devices {
+        if c.is_this_device(d) { continue }
+        let address = crypt_address(mut db, d)?
+        if load_session(mut db, address)?.states.is_empty() { fresh.push(d.clone()) }
+    }
+    let bundles = c.fetch_bundles(fresh)?
+    let out: Vec<Node> = []
+    let introduced = false
+    db.transaction({ mut tx =>
+        for d in devices {
+            if c.is_this_device(d) { continue }
+            let address = crypt_address(mut tx, d)?
+            let bundle: Option<Bundle> = if (try bundles.get(d.to_text())) is .Ok(b) { .Some(b) } else { .None }
+            let text = if c.is_me(d) && !own_message.is_empty() { own_message } else { message }
+            let .Some(enc) = c.seal_for(mut tx, address, bundle, text)? else { continue }
+            if enc.attr("type") == "pkmsg" { introduced = true }
+            if quiet { enc = enc.text("decrypt-fail", "hide") }
+            out.push(Node.new("to").jid("jid", d).with_children([enc]))
+        }
+    })?
+    (out, introduced)
+}
+
+priv fn Client.identity_node(mut db: bsqlite.Database) -> Node needs { std.sys.Fs } fails { bsqlite.Error } {
+    Node.new("device-identity").with_bytes(get(mut db, "device_identity")?)
+}
+
+priv fn Client.own_sender_key(c: Client, mut db: bsqlite.Database, group: Jid) -> SenderKeyRecord needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.os.Errno } {
+    let record = load_sender_key(mut db, group.to_text(), c.lid.signal_address())?
+    if !record.keys.is_empty() { return record }
+    let id = be_number(std.sys.Random.bytes(4)?.view_of()) & 0x7fff_ffff
+    let made = SenderKeyRecord.create(id, fresh_pair()?.secret, fresh_pair()?)
+    save_sender_key(mut db, group.to_text(), c.lid.signal_address(), made)?
+    made
+}
+
+priv fn Client.message_id(c: Client) -> str needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let now = now_s().to_u64()
+    let h = std.crypto.Sha256.new()
+    h.update(be_bytes((now >> 32).to_u32(), 4).view_of())
+    h.update(be_bytes((now & 0xffff_ffff).to_u32(), 4).view_of())
+    h.update(std.bytes.of_str("${c.own.user}@c.us"))
+    h.update(std.sys.Random.bytes(16)?.view_of())
+    let digest = h.finish()
+    "3EB0${std.enc.hex_str_in(digest[0..9], .Upper)}"
+}
+
+priv fn Client.build_direct(mut c: Client, mut db: bsqlite.Database, to: Jid, move head: Node, message: [u8], quiet: bool) -> Node needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let users: Vec<Jid> = [to.clone()]
+    if !c.is_me(to) { users.push(c.lid.bare()) }
+    let devices = c.devices_of(users, true)?
+    let reached = false
+    for d in devices { if d.user == to.user { reached = true } }
+    if !reached { fail LinkError.Refused("WhatsApp lists no devices for this contact") }
+    let (parts, introduced) = c.seal_for_all(mut db, devices, message, device_sent(to.to_text(), message).view_of(), quiet)?
+    let content: Vec<Node> = [Node.new("participants").with_children(parts)]
+    if introduced { content.push(Client.identity_node(mut db)?) }
+    let week = now_s() / TOKEN_WEEK
+    let token = token_for(mut db, to, (week - 3) * TOKEN_WEEK)?
+    let salt = get(mut db, "nct_salt")?
+    if !token.is_empty() {
+        content.push(Node.new("tctoken").with_bytes(token))
+    } else if !salt.is_empty() {
+        content.push(Node.new("cstoken").with_bytes(std.crypto.hmac_sha256(salt.view_of(), std.bytes.of_str(to.to_text())).to_vec()))
+    }
+    let node = head
+    if pn_of(mut db, to)? is .Some(pn) { node = node.jid("peer_recipient_pn", pn) }
+    node.with_children(content)
+}
+
+priv fn Client.build_group(mut c: Client, mut db: bsqlite.Database, to: Jid, move head: Node, message: [u8], quiet: bool) -> Node needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let info = c.group_info(mut db, to)?
+    let by_lid = info.attr("addressing_mode") == "lid"
+    let members: Vec<Jid> = []
+    for p in info.children() { if p.tag == "participant" { members.push(p.address("jid")) } }
+    let devices = c.devices_of(members, false)?
+    let record = c.own_sender_key(mut db, to)?
+    let distribution = record.distribution() ?? fail LinkError.Broken("group key")
+    let (parts, introduced) = c.seal_for_all(mut db, devices, sender_key_message(to.to_text(), distribution.view_of()).view_of(), "", quiet)?
+    let sealed = record.encrypt(padded(message)?.view_of(), random64()?) ?? fail LinkError.Broken("group key")
+    save_sender_key(mut db, to.to_text(), c.lid.signal_address(), record)?
+    let content: Vec<Node> = [Node.new("participants").with_children(parts)]
+    if introduced { content.push(Client.identity_node(mut db)?) }
+    content.push(Node.new("enc").text("v", "2").text("type", "skmsg").with_bytes(sealed))
+    let node = head.text("phash", participant_hash(devices))
+    if by_lid { node = node.text("addressing_mode", "lid") }
+    node.with_children(content)
+}
+
+pub fn Client.resolve(mut c: Client, mut db: bsqlite.Database, chat: str) -> Jid needs { Online } fails { LinkError, bsqlite.Error } {
+    let to = Jid.parse(chat).bare()
+    if to.is_group() || to.server == LID_SERVER { return to }
+    if to.server != USER_SERVER || to.user.is_empty() { fail LinkError.Refused("not a chat this server can write to") }
+    if lid_of(mut db, to)? is .Some(lid) { return lid }
+    let found = c.find_number(mut db, to.user)? ?? fail LinkError.Refused("this number is not on WhatsApp")
+    if found.server == LID_SERVER { return found }
+    lid_of(mut db, found)? ?? fail LinkError.Refused("WhatsApp gave no address for this number")
+}
+
+pub fn Client.deliver(mut c: Client, mut db: bsqlite.Database, to: Jid, kind: str, message: [u8]) -> str needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let id = c.message_id()?
+    let at = now_s()
+    let quiet = kind == "reaction"
+    let head = Node.new("message").text("id", id).text("type", kind).jid("to", to)
+    remember_sent(mut db, id, to.to_text(), message, at)?
+    let node = if to.is_group() { c.build_group(mut db, to, head, message, quiet)? } else { c.build_direct(mut db, to, head, message, quiet)? }
+    c.link.send(node)?
+    let ack = c.answer_to(id)?
+    let problem = ack.attr("error")
+    if !problem.is_empty() && problem != "0" { fail LinkError.Refused("WhatsApp refused the message (code $problem)") }
+    if read_body(message) is .Some(body) {
+        save_message(mut db, Stamp { chat: to.clone(), sender: c.own.bare(), id: id.clone(), from_me: true, at }, body, true)?
+    }
+    if !to.is_group() && !c.is_me(to) { c.share_token(mut db, to)? }
+    id
+}
+
+priv fn Client.share_token(mut c: Client, mut db: bsqlite.Database, to: Jid) needs { Online } fails { LinkError, bsqlite.Error } {
+    let key = "token_week:${to.to_text()}"
+    let week = "${now_s() / TOKEN_WEEK}"
+    if get_text(mut db, key)? == week { return }
+    let token = Node.new("token").jid("jid", to).text("t", "${now_s()}").text("type", "trusted_contact")
+    let id = c.next_id()
+    c.link.send(Node.new("iq").text("id", id).text("xmlns", "privacy").text("type", "set").jid("to", Jid.server_only())
+        .with_children([Node.new("tokens").with_children([token])]))?
+    put(mut db, key, std.bytes.of_str(week))?
+}
+
+pub fn Client.send_again(mut c: Client, mut db: bsqlite.Database, receipt: Node, chat: Jid, sender: Jid, from_me: bool) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let retry = receipt.child("retry") ?? return
+    let id = retry.attr("id")
+    let .Some(found) = recall_sent(mut db, id)? else { return }
+    let (sent_to, message) = found
+    let kind = if pb_find(message.view_of(), 46) is .Some(_) { "reaction" } else { "text" }
+    let outgoing = message.clone()
+    if chat.is_group() {
+        if sent_to != chat.to_text() { return }
+        let distribution = c.own_sender_key(mut db, chat)?.distribution() ?? return
+        outgoing = joined([sender_key_message(chat.to_text(), distribution.view_of()).view_of(), message.view_of()])
+    } else {
+        let asked_by = if from_me { sent_to.clone() } else { (lid_of(mut db, chat)? ?? chat.clone()).bare().to_text() }
+        if sent_to != asked_by { return }
+        if from_me { outgoing = device_sent(sent_to, message.view_of()) }
+    }
+    let address = crypt_address(mut db, sender)?
+    let bundle: Option<Bundle> = if receipt.child("keys") is .Some(_) { read_bundle(receipt) } else { .None }
+    if bundle is .None && (retry.number("count") > 1 || load_session(mut db, address)?.states.is_empty()) {
+        let fetched = c.fetch_bundles([sender.clone()])?
+        if (try fetched.get(sender.to_text())) is .Ok(b) { bundle = .Some(b) }
+    }
+    let enc = c.seal_for(mut db, address, bundle, outgoing.view_of())? ?? return
+    let node = Node.new("message").jid("to", receipt.address("from")).text("type", kind).text("id", id).text("t", retry.attr("t"))
+    if !chat.is_group() { node = node.text("device_fanout", "false") }
+    for key in ["participant", "recipient"] {
+        if !receipt.attr(key).is_empty() { node = node.jid(key, receipt.address(key)) }
+    }
+    let content: Vec<Node> = [enc.clone().text("count", retry.attr("count"))]
+    if enc.attr("type") == "pkmsg" { content.push(Client.identity_node(mut db)?) }
+    c.link.send(node.with_children(content))?
+}
+
+pub fn Client.ask_phone_for_key(mut c: Client, mut db: bsqlite.Database, id: str) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let asked = "sync_asked:$id"
+    let last = std.num.parse_u64(get_text(mut db, asked)?) ?? 0
+    if now_s().to_u64() < last + 3600 { return }
+    let raw: Vec<u8> = []
+    let _ = raw.push_hex_decoded(id) ?? 0
+    let key = proto.Writer.new()
+    key.bytes(1, raw.view_of())
+    let list = proto.Writer.new()
+    list.message(1, key.view_of())
+    let protocol = proto.Writer.new()
+    protocol.uint64(2, 7)
+    protocol.message(8, list.view_of())
+    let message = proto.Writer.new()
+    message.message(12, protocol.view_of())
+    let address = crypt_address(mut db, c.own.bare())?
+    let enc = c.seal_for(mut db, address, .None, message.view_of())? ?? fail LinkError.Refused("no session with the phone")
+    let content: Vec<Node> = [Node.new("meta").text("appdata", "default"), enc.clone()]
+    if enc.attr("type") == "pkmsg" { content.push(Client.identity_node(mut db)?) }
+    let message_id = c.message_id()?
+    put(mut db, asked, std.bytes.of_str("${now_s()}"))?
+    c.link.send(Node.new("message").text("id", message_id).text("type", "text").text("category", "peer").text("push_priority", "high").jid("to", c.own.bare()).with_children(content))?
+    log("asked the phone for the key to the saved names")
+}

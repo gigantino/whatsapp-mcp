@@ -1,0 +1,42 @@
+namespace wamcp
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv fn follow_login(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    if !get_text(mut db, "own")?.is_empty() {
+        say("WhatsApp is already linked.")
+        return true
+    }
+    say("Getting a code from WhatsApp...")
+    let last = ""
+    let started = std.sys.Clock.now()
+    loop {
+        put(mut db, "login_until", std.bytes.of_str("${now_s() + 30}"))?
+        if !get_text(mut db, "own")?.is_empty() {
+            say("\x1b[2J\x1b[HLinked. Your chats are loading now.")
+            return true
+        }
+        let code = get_text(mut db, "qr")?
+        if code.is_empty() && last.is_empty() && std.sys.Clock.now() > started + 30 * SECOND {
+            say("No code arrived. Check that whatsapp-mcp serve is running.")
+            return false
+        }
+        if !code.is_empty() && code != last {
+            if Qr.encode(code) is .Some(q) {
+                say("\x1b[2J\x1b[H${q.terminal()}On your phone: WhatsApp, Settings, Linked devices, Link a device.")
+            }
+            last = code
+        }
+        std.sys.Clock.sleep(std.time.millis(400))
+    }
+}
+
+pub fn login(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let db = open_store(path)?
+        defer bsqlite.Database.close(move db)
+        if follow_login(mut db)? { 0 } else { 1 }
+    } catch {
+        e => { log("database error: $e"); 1 }
+    }
+}

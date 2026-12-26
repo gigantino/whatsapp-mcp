@@ -1,0 +1,186 @@
+namespace wamcp
+
+priv struct Size { version: u64, ec: u64, blocks: u64, short: u64, longer: u64, marks: [u64; 4] }
+
+priv const SIZES: [Size; 6] = [
+    Size { version: 10, ec: 18, blocks: 4, short: 68, longer: 2, marks: [6, 28, 50, 0] },
+    Size { version: 11, ec: 20, blocks: 4, short: 81, longer: 0, marks: [6, 30, 54, 0] },
+    Size { version: 12, ec: 24, blocks: 4, short: 92, longer: 2, marks: [6, 32, 58, 0] },
+    Size { version: 13, ec: 26, blocks: 4, short: 107, longer: 0, marks: [6, 34, 62, 0] },
+    Size { version: 14, ec: 30, blocks: 4, short: 115, longer: 1, marks: [6, 26, 46, 66] },
+    Size { version: 15, ec: 22, blocks: 6, short: 87, longer: 1, marks: [6, 26, 48, 70] },
+]
+
+pub struct Qr { pub side: u64, dark: Vec<bool>, fixed: Vec<bool> }
+
+priv fn gf_mul(a: u64, b: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        let bit = 7 - i
+        out = out << 1
+        if out > 255 { out ^= 0x11d }
+        if ((b >> bit.to_u32()) & 1) == 1 { out ^= a }
+    }
+    out
+}
+
+priv fn check_words(data: [u8], count: u64) -> Vec<u8> {
+    let poly: Vec<u64> = Vec.filled(count, 0u64)
+    poly[count - 1] = 1
+    let root: u64 = 1
+    for _ in 0..count {
+        for j in 0..count {
+            poly[j] = gf_mul(poly[j], root)
+            if j + 1 < count { poly[j] ^= poly[j + 1] }
+        }
+        root = gf_mul(root, 2)
+    }
+    let left: Vec<u64> = Vec.filled(count, 0u64)
+    for x in data {
+        let factor = x.to_u64() ^ left[0]
+        for j in 0..count {
+            let next: u64 = if j + 1 < count { left[j + 1] } else { 0 }
+            left[j] = next ^ gf_mul(poly[j], factor)
+        }
+    }
+    let out: Vec<u8> = []
+    for x in left { out.push(x.to_u8()) }
+    out
+}
+
+priv fn Qr.set(mut q: Qr, row: u64, col: u64, on: bool) {
+    q.dark[row * q.side + col] = on
+    q.fixed[row * q.side + col] = true
+}
+
+pub fn Qr.at(q: Qr, row: u64, col: u64) -> bool { q.dark[row * q.side + col] }
+
+priv fn gap(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn Qr.draw_finder(mut q: Qr, row: u64, col: u64) {
+    for r in 0..9 {
+        for c in 0..9 {
+            if row + r < 4 || col + c < 4 { continue }
+            let y = row + r - 4
+            let x = col + c - 4
+            if y >= q.side || x >= q.side { continue }
+            let far = std.num.max(gap(r, 4), gap(c, 4))
+            q.set(y, x, far != 2 && far != 4)
+        }
+    }
+}
+
+priv fn coded_words(size: Size, data: [u8]) -> Vec<u8> {
+    let total = size.short * size.blocks + size.longer
+    let bits: Vec<u8> = [0x40 | (data.len() >> 12).to_u8(), ((data.len() >> 4) & 255).to_u8()]
+    let carry = ((data.len() & 15) << 4).to_u8()
+    for x in data {
+        bits.push(carry | (x >> 4))
+        carry = (x & 15) << 4
+    }
+    bits.push(carry)
+    let pad: u8 = 0xec
+    while bits.len() < total {
+        bits.push(pad)
+        pad ^= 0xec ^ 0x11
+    }
+    let blocks: Vec<Vec<u8>> = []
+    let checks: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for i in 0..size.blocks {
+        let len = if i >= size.blocks - size.longer { size.short + 1 } else { size.short }
+        let block = bits.view_of()[at..at + len].to_vec()
+        checks.push(check_words(block.view_of(), size.ec))
+        blocks.push(block)
+        at += len
+    }
+    let out: Vec<u8> = []
+    for i in 0..size.short + 1 { for block in blocks { if i < block.len() { out.push(block[i]) } } }
+    for i in 0..size.ec { for check in checks { out.push(check[i]) } }
+    out
+}
+
+priv fn code_bits(value: u64, extra: u64, poly: u64) -> u64 {
+    let rest = value
+    for _ in 0..extra {
+        rest = rest << 1
+        if (rest >> extra.to_u32()) != 0 && ((rest >> (extra.to_u32())) & 1) == 1 { rest ^= poly }
+    }
+    (value << extra.to_u32()) | (rest & ((1u64 << extra.to_u32()) - 1))
+}
+
+pub fn Qr.encode(text: str) -> Option<Qr> {
+    let data: [u8] = std.bytes.of_str(text)
+    let chosen: Option<Size> = .None
+    for s in SIZES { if chosen is .None && data.len() + 3 <= s.short * s.blocks + s.longer { chosen = .Some(s) } }
+    let .Some(size) = chosen else { return .None }
+    let side = size.version * 4 + 17
+    let q = Qr { side, dark: Vec.filled(side * side, false), fixed: Vec.filled(side * side, false) }
+    for i in 0..side {
+        q.set(6, i, i % 2 == 0)
+        q.set(i, 6, i % 2 == 0)
+    }
+    q.draw_finder(3, 3)
+    q.draw_finder(3, side - 4)
+    q.draw_finder(side - 4, 3)
+    for r in size.marks {
+        for c in size.marks {
+            if r == 0 || c == 0 || (r == 6 && c == 6) || (r == 6 && c == side - 7) || (r == side - 7 && c == 6) { continue }
+            for y in 0..5 { for x in 0..5 { q.set(r + y - 2, c + x - 2, std.num.max(gap(y, 2), gap(x, 2)) != 1) } }
+        }
+    }
+    let format = code_bits(8, 10, 0x537) ^ 0x5412
+    for i in 0..15 {
+        let on = ((format >> i.to_u32()) & 1) == 1
+        if i < 6 { q.set(i, 8, on) } else if i < 8 { q.set(i + 1, 8, on) } else if i == 8 { q.set(8, 7, on) } else { q.set(8, 14 - i, on) }
+        if i < 8 { q.set(8, side - 1 - i, on) } else { q.set(side + i - 15, 8, on) }
+    }
+    q.set(side - 8, 8, true)
+    let version = code_bits(size.version, 12, 0x1f25)
+    for i in 0..18 {
+        let on = ((version >> i.to_u32()) & 1) == 1
+        q.set(side - 11 + i % 3, i / 3, on)
+        q.set(i / 3, side - 11 + i % 3, on)
+    }
+    let words = coded_words(size, data)
+    let bit: u64 = 0
+    let right = side - 1
+    let up = true
+    loop {
+        for step in 0..side {
+            let row = if up { side - 1 - step } else { step }
+            for col in [right, right - 1] {
+                if q.fixed[row * side + col] { continue }
+                let on = bit < words.len() * 8 && ((words[bit / 8] >> (7 - bit % 8).to_u8()) & 1) == 1
+                bit += 1
+                q.dark[row * side + col] = on != ((row + col) % 2 == 0)
+            }
+        }
+        up = !up
+        if right < 3 { break }
+        right -= 2
+        if right == 6 { right = 5 }
+    }
+    .Some(q)
+}
+
+priv fn Qr.dark_with_margin(q: Qr, row: u64, col: u64) -> bool {
+    if row < 2 || col < 2 || row >= q.side + 2 || col >= q.side + 2 { return false }
+    q.at(row - 2, col - 2)
+}
+
+pub fn Qr.terminal(q: Qr) -> str {
+    let full = q.side + 4
+    let out = ""
+    let row: u64 = 0
+    while row < full {
+        for col in 0..full {
+            let upper = if q.dark_with_margin(row, col) { "16" } else { "231" }
+            let lower = if q.dark_with_margin(row + 1, col) { "16" } else { "231" }
+            out.push("\x1b[38;5;${upper};48;5;${lower}m\u{2580}")
+        }
+        out.push("\x1b[0m\n")
+        row += 2
+    }
+    out
+}

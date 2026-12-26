@@ -1,0 +1,178 @@
+namespace wamcp
+
+const MEDIA_LIMIT: u64 = 100_663_296
+const JOB_PATIENCE: i64 = 60
+
+pub fn Client.download(mut c: Client, m: Remote) -> Vec<u8> needs { Online } fails { LinkError, MediaError } {
+    if !m.path.starts_with("/") { fail MediaError.Unavailable("no download address") }
+    let reply = c.ask("w:m", "set", Jid.server_only(), [Node.new("media_conn")])?
+    let conn = reply.child("media_conn") ?? fail MediaError.Unavailable("no media servers")
+    let hash = std.enc.base64_str(m.enc_sha.view_of(), .Url)
+    let last = "no media servers"
+    for host in conn.children() {
+        if host.tag != "host" { continue }
+        let url = "https://${host.attr("hostname")}${m.path}&hash=$hash&mms-type=${if m.keys == "History" { "md-msg-hist" } else { "md-app-state" }}&__wa-mms="
+        let got = try {
+            let req = http.ClientRequest.get(url)
+                .with_header("Origin", "https://web.whatsapp.com")?
+                .with_header("Referer", "https://web.whatsapp.com/")?
+                .with_max_response_bytes(MEDIA_LIMIT)
+            let answer = http.Client.execute(req)?
+            if answer.status == 403 || answer.status == 404 || answer.status == 410 { fail MediaError.Unavailable("the file is no longer on WhatsApp's servers") }
+            if answer.status != 200 { fail MediaError.Unavailable("the media server answered ${answer.status}") }
+            answer.body.clone()
+        } catch {
+            MediaError.Unavailable(why) => { last = why; continue }
+            MediaError.Tampered => { last = "damaged file"; continue }
+            _ => { last = "the media server could not be reached"; continue }
+        }
+        c.heard_at = std.sys.Clock.now()
+        return open_media(m.key.view_of(), m.keys, got.view_of(), m.sha.view_of(), m.enc_sha.view_of())?
+    }
+    fail MediaError.Unavailable(last)
+}
+
+priv fn Client.run_history(mut c: Client, mut db: bsqlite.Database, text: str) needs { Online } fails { LinkError, MediaError, bsqlite.Error } {
+    let notice = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? fail MediaError.Tampered
+    let n = notice.view_of()
+    let packed = pb_bytes(n, 11)
+    if packed.is_empty() {
+        packed = c.download(Remote {
+            keys: "History", path: pb_text(n, 5), key: pb_bytes(n, 3), sha: pb_bytes(n, 1), enc_sha: pb_bytes(n, 4)
+        })?
+    }
+    let data = inflate_zlib(packed.view_of()) ?? fail MediaError.Tampered
+    absorb_history(mut db, c.own, data.view_of())?
+    log("history part added, ${pb_uint(n, 9) ?? 0}% done")
+}
+
+priv struct Known { sender: Jid, text: str }
+
+priv fn known_message(mut db: bsqlite.Database, chat: str, id: str) -> Option<Known> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.text(id)]
+    let rows = db.query_params("SELECT sender, text FROM messages WHERE chat = ?1 AND id = ?2", args)?
+    if rows.is_empty() { return .None }
+    .Some(Known { sender: Jid.parse(cell_text(rows, 0, 0)), text: cell_text(rows, 0, 1) })
+}
+
+priv fn Client.perform(mut c: Client, mut db: bsqlite.Database, job: Job) -> str needs { Online } fails { LinkError, MediaError, bsqlite.Error, std.os.Errno } {
+    if job.kind == "history" {
+        c.run_history(mut db, job.text)?
+        return "done"
+    }
+    if job.kind == "names" { return c.sync_names(mut db)? }
+    let to = c.resolve(mut db, job.chat)?
+    let chat = shown(mut db, to)?
+    if job.arg.is_empty() { return c.deliver(mut db, to, "text", text_message(job.text, "", "", "").view_of())? }
+    let found = known_message(mut db, chat, job.arg)? ?? fail LinkError.Refused("the message to answer isn't in this chat")
+    let sender = (lid_of(mut db, found.sender)? ?? found.sender.clone()).bare().to_text()
+    c.deliver(mut db, to, "text", text_message(job.text, job.arg, sender, found.text).view_of())?
+}
+
+priv fn Client.work(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let job = next_job(mut db)? ?? return
+    if !start_job(mut db, job.seq)? { return }
+    if job.kind != "history" && now_s() - job.at > JOB_PATIENCE {
+        finish_job(mut db, job.seq, "failed", "WhatsApp was not connected in time, nothing was sent")?
+        return
+    }
+    try {
+        let result = c.perform(mut db, job)?
+        finish_job(mut db, job.seq, "done", result)?
+    } catch {
+        LinkError.Refused(why) => finish_job(mut db, job.seq, "failed", why)?
+        LinkError.Silent => finish_job(mut db, job.seq, "failed", "WhatsApp did not confirm in time, so check the chat before trying again")?
+        MediaError.Unavailable(why) => finish_job(mut db, job.seq, "failed", why)?
+        MediaError.Tampered => finish_job(mut db, job.seq, "failed", "the downloaded file did not match its signature")?
+        e => {
+            if job.kind != "history" { finish_job(mut db, job.seq, "failed", "the connection dropped, so check the chat before trying again")? }
+            fail e
+        }
+    }
+}
+
+priv fn recover_jobs(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("UPDATE outbox SET state = 'waiting' WHERE state = 'running' AND kind = 'history'")?
+    let _ = db.exec("UPDATE outbox SET state = 'failed', text = '', result = 'the server restarted, so check the chat before trying again' WHERE state = 'running'")?
+}
+
+priv fn expire_jobs(mut db: bsqlite.Database, why: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.text(why), bsqlite.OwnedVal.Int(now_s() - 5)]
+    let _ = db.exec_params("UPDATE outbox SET state = 'failed', text = '', result = ?1 WHERE state = 'waiting' AND kind <> 'history' AND at < ?2", args)?
+}
+
+priv fn run_link(mut db: bsqlite.Database, endpoint: Endpoint, own: Jid) -> Ending needs { Online } fails { LinkError, NoiseError, bsqlite.Error, std.os.Errno } {
+    let account = load_account(mut db)?
+    let lid = Jid.parse(get_text(mut db, "lid")?)
+    let r = std.sys.Random.bytes(2)?
+    let payload = if own.user.is_empty() { registration_payload(account) } else { login_payload(own) }
+    let link = Link.open(endpoint, account.noise, payload.view_of())?
+    let c = Client.start(move link, account, own, lid, "${r[0]}.${r[1]}-")
+    defer Client.close(move c)
+    while c.ending is .None {
+        c.step(mut db, SECOND / 4)?
+        if c.ready { c.work(mut db)? }
+    }
+    match c.ending {
+        .Some(.LoggedOut(why)) => .LoggedOut(why.clone())
+        .Some(.Halted(why)) => .Halted(why.clone())
+        _ => .Again
+    }
+}
+
+priv fn rest(seconds: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds.to_i64())) }
+
+pub fn login_wanted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    (std.num.parse_u64(get_text(mut db, "login_until")?) ?? 0) > now_s().to_u64()
+}
+
+pub fn run_engine(mut db: bsqlite.Database, endpoint: Endpoint, rounds: Option<u64>) needs { Online } fails { bsqlite.Error, std.os.Errno } {
+    recover_jobs(mut db)?
+    let wait: u64 = 1
+    let done: u64 = 0
+    loop {
+        if rounds is .Some(limit) { if done >= limit { return } }
+        done += 1
+        let own = Jid.parse(get_text(mut db, "own")?)
+        if own.user.is_empty() {
+            put(mut db, "state", "not linked")?
+            if !login_wanted(mut db)? {
+                expire_jobs(mut db, "WhatsApp is not linked yet")?
+                rest(1)
+                continue
+            }
+        }
+        let started = std.sys.Clock.now()
+        let ending: Ending = try { run_link(mut db, endpoint, own)? } catch {
+            LinkError.Untrusted => .Halted("the server's certificate is not WhatsApp's")
+            LinkError.Broken(why) => { log("connection broke: $why"); .Again }
+            LinkError.Refused(why) => { log("request refused: $why"); .Again }
+            LinkError.Closed => { log("connection closed"); .Again }
+            LinkError.Silent => { log("connection went silent"); .Again }
+            NoiseError.BadKey | NoiseError.BadTag | NoiseError.BadLength => { log("handshake failed"); .Again }
+            e => fail e
+        }
+        put(mut db, "qr", "")?
+        match ending {
+            .LoggedOut(why) => {
+                log("logged out: $why")
+                forget_account(mut db)?
+                put(mut db, "notice", std.bytes.of_str(why))?
+                wait = 1
+            }
+            .Halted(why) => {
+                log("stopped: $why")
+                put(mut db, "state", std.bytes.of_str(why))?
+                expire_jobs(mut db, why)?
+                rest(600)
+            }
+            .Again => {
+                if !own.user.is_empty() { put(mut db, "state", "reconnecting")? }
+                expire_jobs(mut db, "WhatsApp is reconnecting, nothing was sent")?
+                if std.sys.Clock.now() > started + 60 * SECOND { wait = 1 }
+                rest(wait)
+                if wait < 60 { wait *= 2 }
+            }
+        }
+    }
+}

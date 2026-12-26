@@ -1,0 +1,144 @@
+namespace wamcp
+
+pub bundle Online = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, http.HostLookup, http.Client }
+
+pub const SECOND: u64 = 1_000_000_000
+
+pub const CERT_ROOT: [u8; 32] = [0x14, 0x23, 0x75, 0x57, 0x4d, 0x0a, 0x58, 0x71, 0x66, 0xaa, 0xe7, 0x1e, 0xbe, 0x51, 0x64, 0x37, 0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8, 0xee, 0x6b]
+
+@derive(Eq, Show)
+pub enum LinkError { Closed, Silent, Untrusted, Broken(str), Refused(str) }
+
+pub struct Endpoint { pub url: str = "wss://web.whatsapp.com/ws/chat", pub root: [u8; 32] = CERT_ROOT }
+
+pub struct Link {
+    priv ws: http.WsConn
+    priv tokens: TokenIndex
+    priv read_key: [u8; 32]
+    priv write_key: [u8; 32]
+    priv reads: u32
+    priv writes: u32
+    priv pending: Vec<u8>
+}
+
+priv fn framed(header: [u8], data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(data.len() + 8)
+    b.push_bytes(header)
+    b.push_u24_be(data.len().to_u32())
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+priv fn link_error(e: http.WsConnError) -> LinkError {
+    match e {
+        .Transport(http.FetchError.Timeout {}) => .Silent
+        .Transport(t) => .Broken("$t")
+        .Protocol(p) => .Broken("$p")
+    }
+}
+
+priv fn transmit(mut ws: http.WsConn, data: [u8]) needs { Online } fails { LinkError } {
+    ws.send_binary(data, std.sys.Clock.now() + 20 * SECOND) catch { e => fail link_error(e) }
+}
+
+priv fn receive(mut ws: http.WsConn, mut pending: Vec<u8>, deadline: u64) -> Vec<u8> needs { Online } fails { LinkError } {
+    loop {
+        if pending.len() >= 3 {
+            let size = (pending[0].to_u64() << 16) | (pending[1].to_u64() << 8) | pending[2].to_u64()
+            if pending.len() >= size + 3 {
+                let frame = pending.view_of()[3..size + 3].to_vec()
+                pending = pending.view_of()[size + 3..pending.len()].to_vec()
+                return frame
+            }
+        }
+        let event = ws.next_event(deadline) catch { e => fail link_error(e) }
+        match event {
+            .Some(.Message(.Binary(data))) => pending.push_bytes(data.view_of())
+            .Some(_) => {}
+            .None => fail .Closed
+        }
+    }
+}
+
+priv fn check_certificate(chain: [u8], server_key: [u8], root: [u8; 32], now: u64) -> bool {
+    let middle = pb_bytes(chain, 2)
+    let leaf = pb_bytes(chain, 1)
+    let middle_details = pb_bytes(middle.view_of(), 1)
+    let leaf_details = pb_bytes(leaf.view_of(), 1)
+    if !xeddsa_verify(root, middle_details.view_of(), pb_bytes(middle.view_of(), 2).view_of()) { return false }
+    let middle_key = to_key32(pb_bytes(middle_details.view_of(), 3).view_of()) ?? return false
+    if !xeddsa_verify(middle_key, leaf_details.view_of(), pb_bytes(leaf.view_of(), 2).view_of()) { return false }
+    if (pb_uint(middle_details.view_of(), 2) ?? 0) != 0 { return false }
+    if (pb_uint(leaf_details.view_of(), 2) ?? 0) != (pb_uint(middle_details.view_of(), 1) ?? 0) { return false }
+    if pb_bytes(leaf_details.view_of(), 3).view_of() != server_key { return false }
+    for d in [middle_details, leaf_details] {
+        if now < (pb_uint(d.view_of(), 4) ?? 0) { return false }
+        if now > (pb_uint(d.view_of(), 5) ?? 0) { return false }
+    }
+    true
+}
+
+priv fn shake(mut ws: http.WsConn, mut pending: Vec<u8>, root: [u8; 32], own: Pair, payload: [u8]) -> ([u8; 32], [u8; 32]) needs { Online } fails { LinkError, NoiseError, std.os.Errno } {
+    let eph = fresh_pair()?
+    let noise = Noise.start(WA_HEADER)
+    noise.authenticate(eph.public)
+    let hello = proto.Writer.new()
+    hello.bytes(1, eph.public)
+    let first = proto.Writer.new()
+    first.message(2, hello.view_of())
+    transmit(mut ws, framed(WA_HEADER, first.view_of()).view_of())?
+    let reply = receive(mut ws, mut pending, std.sys.Clock.now() + 20 * SECOND)?
+    let server = pb_bytes(reply.view_of(), 3)
+    let server_eph = to_key32(pb_bytes(server.view_of(), 1).view_of())?
+    noise.authenticate(server_eph)
+    noise.mix_dh(eph.secret, server_eph)?
+    let server_key = to_key32(noise.decrypt(pb_bytes(server.view_of(), 2).view_of())?.view_of())?
+    noise.mix_dh(eph.secret, server_key)?
+    let chain = noise.decrypt(pb_bytes(server.view_of(), 3).view_of())?
+    if !check_certificate(chain.view_of(), server_key, root, now_s().to_u64()) { fail LinkError.Untrusted }
+    let sealed_key = noise.encrypt(own.public)?
+    noise.mix_dh(own.secret, server_eph)?
+    let sealed_payload = noise.encrypt(payload)?
+    let finish = proto.Writer.new()
+    finish.bytes(1, sealed_key.view_of())
+    finish.bytes(2, sealed_payload.view_of())
+    let last = proto.Writer.new()
+    last.message(4, finish.view_of())
+    transmit(mut ws, framed("", last.view_of()).view_of())?
+    noise.split()?
+}
+
+pub fn Link.open(endpoint: Endpoint, own: Pair, payload: [u8]) -> Link needs { Online } fails { LinkError, NoiseError, std.os.Errno } {
+    let headers: Vec<(str, str)> = [("Origin", "https://web.whatsapp.com")]
+    let config = http.WsDialConfig { client: http.WsClientConfig { max_frame_bytes: 20_971_520, max_message_bytes: 20_971_520 } }
+    let ws = http.WsConn.connect(endpoint.url, headers.view_of(), .None, config) catch { e => fail link_error(e) }
+    errdefer http.WsConn.abort(move ws)
+    let pending: Vec<u8> = []
+    let (write_key, read_key) = shake(mut ws, mut pending, endpoint.root, own, payload)?
+    Link { ws, tokens: TokenIndex.new(), read_key, write_key, reads: 0, writes: 0, pending }
+}
+
+pub fn Link.shut(move l: Link) needs { Online } {
+    let Link { ws, tokens: _, read_key: _, write_key: _, reads: _, writes: _, pending: _ } = move l
+    http.WsConn.abort(move ws)
+}
+
+pub fn Link.send(mut l: Link, node: Node) needs { Online } fails { LinkError } {
+    let out = std.bytes.Bytes.new()
+    let nonce = counter_nonce(l.writes)
+    l.writes += 1
+    try { std.crypto.aes_gcm_seal(l.write_key, nonce, "", encode_node(node, l.tokens).view_of(), mut out)? } catch { _ => fail LinkError.Broken("seal") }
+    transmit(mut l.ws, framed("", out.view_of()).view_of())?
+}
+
+pub fn Link.next(mut l: Link, deadline: u64) -> Option<Node> needs { Online } fails { LinkError } {
+    let frame = receive(mut l.ws, mut l.pending, deadline) catch {
+        LinkError.Silent => return .None
+        e => fail e
+    }
+    let out = std.bytes.Bytes.new()
+    let nonce = counter_nonce(l.reads)
+    l.reads += 1
+    try { std.crypto.aes_gcm_open(l.read_key, nonce, "", frame.view_of(), mut out)? } catch { _ => fail LinkError.Broken("frame failed to decrypt") }
+    .Some(decode_node(out.view_of()) ?? Node.new("unreadable"))
+}

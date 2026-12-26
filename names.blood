@@ -1,0 +1,114 @@
+namespace wamcp
+
+priv const NAME_LIST: str = "critical_unblock_low"
+
+pub fn save_sync_keys(mut db: bsqlite.Database, share: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for k in pb_list(share, 1) {
+        let id = pb_bytes(pb_bytes(k.view_of(), 1).view_of(), 1)
+        let data = pb_bytes(pb_bytes(k.view_of(), 2).view_of(), 1)
+        if id.is_empty() || data.is_empty() { continue }
+        put(mut db, "sync_key:${std.enc.hex_str(id.view_of())}", data.view_of())?
+    }
+}
+
+@derive(Eq, Show)
+pub enum NameError { NoKey(str), Forged }
+
+pub struct SavedName { pub jid: str, pub full: str, pub lid: str, pub pn: str, pub gone: bool }
+
+pub fn open_name(removed: bool, record: [u8], key: [u8]) -> Option<SavedName> fails { NameError } {
+    let id = pb_bytes(pb_bytes(record, 3).view_of(), 1)
+    let index_mac = pb_bytes(pb_bytes(record, 1).view_of(), 1)
+    let blob = pb_bytes(pb_bytes(record, 2).view_of(), 1)
+    if blob.len() < 64 { fail .Forged }
+    let expanded = try { std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract([0u8; 32], key), "WhatsApp Mutation Keys", 160)? } catch { _ => fail NameError.Forged }
+    let k = expanded.view_of()
+    let content = blob.view_of()[0..blob.len() - 32]
+    let operation: u8 = if removed { 2 } else { 1 }
+    let covered = joined([[operation], id.view_of(), content, [0u8; 7], [(id.len() + 1).to_u8()]])
+    let mac = std.crypto.hmac_sha512(k[64..96], covered.view_of())
+    if !std.crypto.ct_eq(mac[0..32], blob.view_of()[blob.len() - 32..blob.len()]) { fail .Forged }
+    let plain = cbc_decrypt(k[32..64], content[0..16], content[16..content.len()]) ?? fail NameError.Forged
+    let index = pb_bytes(plain.view_of(), 1)
+    if !std.crypto.ct_eq(std.crypto.hmac_sha256(k[0..32], index.view_of()), index_mac.view_of()) { fail .Forged }
+    let path = std.json.decode_bytes<Vec<str>>(index.view_of()) ?? return .None
+    if path.len() < 2 || path[0] != "contact" { return .None }
+    let contact = pb_bytes(pb_bytes(plain.view_of(), 2).view_of(), 3)
+    let full = pb_text(contact.view_of(), 1)
+    if full.is_empty() { full = pb_text(contact.view_of(), 2) }
+    .Some(SavedName { jid: path[1].clone(), full, lid: pb_text(contact.view_of(), 3), pn: pb_text(contact.view_of(), 5), gone: removed })
+}
+
+priv fn store_name(mut db: bsqlite.Database, removed: bool, record: [u8]) -> bool needs { std.sys.Fs } fails { NameError, bsqlite.Error } {
+    let id = std.enc.hex_str(pb_bytes(pb_bytes(record, 3).view_of(), 1).view_of())
+    let key = get(mut db, "sync_key:$id")?
+    if key.is_empty() { fail NameError.NoKey(id) }
+    let n = open_name(removed, record, key.view_of())? ?? return false
+    let who = Jid.parse(n.jid)
+    learn_lid(mut db, who, Jid.parse(n.lid))?
+    learn_lid(mut db, who, Jid.parse(n.pn))?
+    if n.gone {
+        let args = [bsqlite.OwnedVal.text(shown(mut db, who)?)]
+        let _ = db.exec_params("UPDATE contacts SET name = '' WHERE jid = ?1", args)?
+    } else {
+        name_contact(mut db, who, n.full, "")?
+    }
+    true
+}
+
+priv fn Client.fetch_blob(mut c: Client, r: [u8]) -> Vec<u8> needs { Online } fails { LinkError, MediaError } {
+    c.download(Remote { keys: "App State", path: pb_text(r, 2), key: pb_bytes(r, 1), sha: pb_bytes(r, 5), enc_sha: pb_bytes(r, 6) })?
+}
+
+priv fn Client.sync_page(mut c: Client, mut db: bsqlite.Database, from: u64) -> (u64, bool, u64) needs { Online } fails { LinkError, MediaError, NameError, bsqlite.Error } {
+    let ask = Node.new("collection").text("name", NAME_LIST).text("return_snapshot", if from == 0 { "true" } else { "false" })
+    if from > 0 { ask = ask.text("version", "$from") }
+    let reply = c.ask("w:sync:app:state", "set", Jid.server_only(), [Node.new("sync").with_children([ask])])?
+    let page = (reply.child("sync") ?? fail LinkError.Refused("no saved names")).child("collection") ?? fail LinkError.Refused("no saved names")
+    let version = from
+    let changes: Vec<(bool, Vec<u8>)> = []
+    let packed = page.child_bytes("snapshot")
+    if !packed.is_empty() {
+        let snapshot = c.fetch_blob(packed.view_of())?
+        version = pb_uint(pb_bytes(snapshot.view_of(), 1).view_of(), 1) ?? 0
+        for r in pb_list(snapshot.view_of(), 2) { changes.push((false, r.clone())) }
+    }
+    for p in (page.child("patches") ?? Node.new("patches")).children() {
+        let patch = p.bytes()
+        let list = pb_list(patch.view_of(), 2)
+        if pb_find(patch.view_of(), 3) is .Some(outside) { list = pb_list(c.fetch_blob(outside.view_of())?.view_of(), 1) }
+        for m in list { changes.push(((pb_uint(m.view_of(), 1) ?? 0) == 1, pb_bytes(m.view_of(), 2))) }
+        version = pb_uint(pb_bytes(patch.view_of(), 1).view_of(), 1) ?? version
+    }
+    let stored: u64 = 0
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    try { for m in changes { if store_name(mut db, m.0, m.1.view_of())? { stored += 1 } } } catch {
+        e => {
+            let _ = try db.exec("ROLLBACK")
+            fail e
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    (version, page.attr("has_more_patches") == "true", stored)
+}
+
+pub fn Client.sync_names(mut c: Client, mut db: bsqlite.Database) -> str needs { Online } fails { LinkError, MediaError, bsqlite.Error, std.os.Errno } {
+    let version = std.num.parse_u64(get_text(mut db, "names_version")?) ?? 0
+    let total: u64 = 0
+    for _ in 0..50 {
+        let (next, more, stored) = try { c.sync_page(mut db, version)? } catch {
+            NameError.NoKey(id) => {
+                c.ask_phone_for_key(mut db, id)?
+                return "waiting for the phone to share a key"
+            }
+            NameError.Forged => fail MediaError.Tampered
+            e => fail e
+        }
+        total += stored
+        version = next
+        put(mut db, "names_version", std.bytes.of_str("$version"))?
+        if !more { break }
+    }
+    log("saved names updated: $total")
+    "$total"
+}

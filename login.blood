@@ -1,0 +1,154 @@
+namespace wamcp
+
+pub const WEB_VERSION: [u64; 3] = [2, 3000, 1060380832]
+pub const DEVICE_NAME: str = "WhatsApp MCP"
+priv const DESKTOP: u64 = 7
+
+pub fn be_bytes(value: u32, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width { out.push(((value >> ((width - 1 - i) * 8).to_u32()) & 255).to_u8()) }
+    out
+}
+
+pub fn be_number(data: [u8]) -> u32 {
+    let out: u32 = 0
+    for x in data { out = ((out & 0xff_ffff) << 8) | x.to_u32() }
+    out
+}
+
+pub fn joined(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+priv fn device_props() -> Vec<u8> {
+    let version = proto.Writer.new()
+    version.present_uint64(1, 0)
+    version.present_uint64(2, 1)
+    version.present_uint64(3, 0)
+    let history = proto.Writer.new()
+    history.uint64(3, 10240)
+    for field in [4u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 14u32, 15u32] { history.bool(proto.FieldNumber(field), true) }
+    history.uint64(19, 60)
+    for field in [21u32, 22u32, 24u32] { history.bool(proto.FieldNumber(field), true) }
+    let w = proto.Writer.new()
+    w.string(1, DEVICE_NAME)
+    w.message(2, version.view_of())
+    w.uint64(3, DESKTOP)
+    w.present_bool(4, false)
+    w.message(5, history.view_of())
+    w.finish()
+}
+
+priv fn base_payload() -> proto.Writer {
+    let version = proto.Writer.new()
+    for i in 0..3 { version.present_uint64(proto.FieldNumber((i + 1).to_u32()), WEB_VERSION[i]) }
+    let agent = proto.Writer.new()
+    agent.uint64(1, 14)
+    agent.message(2, version.view_of())
+    agent.string(3, "000")
+    agent.string(4, "000")
+    agent.string(5, "0.1")
+    agent.present_string(6, "")
+    agent.string(7, "Desktop")
+    agent.string(8, "0.1")
+    agent.present_uint64(10, 0)
+    agent.string(11, "en")
+    agent.string(12, "US")
+    let web = proto.Writer.new()
+    web.present_uint64(4, 0)
+    let w = proto.Writer.new()
+    w.message(5, agent.view_of())
+    w.message(6, web.view_of())
+    w.uint64(12, 1)
+    w.uint64(13, 1)
+    w
+}
+
+pub fn registration_payload(a: Account) -> Vec<u8> {
+    let version = "${WEB_VERSION[0]}.${WEB_VERSION[1]}.${WEB_VERSION[2]}"
+    let pairing = proto.Writer.new()
+    pairing.bytes(1, be_bytes(a.registration, 4).view_of())
+    pairing.bytes(2, [5u8])
+    pairing.bytes(3, a.identity.public)
+    pairing.bytes(4, be_bytes(SIGNED_PREKEY_ID, 3).view_of())
+    pairing.bytes(5, a.signed.public)
+    pairing.bytes(6, a.signature.view_of())
+    pairing.bytes(7, std.crypto.md5(std.bytes.of_str(version)))
+    pairing.bytes(8, device_props().view_of())
+    let w = base_payload()
+    w.present_bool(3, false)
+    w.message(19, pairing.view_of())
+    w.present_bool(33, false)
+    w.finish()
+}
+
+pub fn login_payload(own: Jid) -> Vec<u8> {
+    let w = base_payload()
+    w.uint64(1, std.num.parse_u64(own.user) ?? 0)
+    w.bool(3, true)
+    w.present_uint64(18, own.device.to_u64())
+    w.uint64(24, 1)
+    w.bool(33, true)
+    w.bool(41, true)
+    w.finish()
+}
+
+pub fn qr_text(a: Account, reference: [u8]) -> str {
+    let noise = std.enc.base64_str(a.noise.public, .Standard)
+    let identity = std.enc.base64_str(a.identity.public, .Standard)
+    let adv = std.enc.base64_str(a.adv.view_of(), .Standard)
+    "https://wa.me/settings/linked_devices#${std.text.from_utf8_lossy(reference)},$noise,$identity,$adv,9"
+}
+
+pub struct Paired { pub own: Jid, pub lid: Jid, pub identity: Vec<u8>, pub reply: Node }
+
+@derive(Eq, Show)
+pub struct PairError { pub code: str, pub text: str }
+
+priv fn signed_identity(details: [u8], key: [u8], account_signature: [u8], device_signature: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.bytes(1, details)
+    w.bytes(2, key)
+    w.bytes(3, account_signature)
+    w.bytes(4, device_signature)
+    w.finish()
+}
+
+pub fn accept_pairing(a: Account, request: Node, entropy: [u8; 64]) -> Paired fails { PairError } {
+    let success = request.child("pair-success") ?? fail PairError { code: "500", text: "internal-error" }
+    let device = success.child("device") ?? fail PairError { code: "500", text: "internal-error" }
+    let container = success.child_bytes("device-identity")
+    let signed = pb_bytes(container.view_of(), 1)
+    let hosted = (pb_uint(container.view_of(), 3) ?? 0) == 1
+    let covered = if hosted { joined([[6u8, 5u8], signed.view_of()]) } else { signed.clone() }
+    if !std.crypto.hmac_sha256_verify(a.adv.view_of(), covered.view_of(), pb_bytes(container.view_of(), 2).view_of()) {
+        fail PairError { code: "401", text: "hmac-mismatch" }
+    }
+    let details = pb_bytes(signed.view_of(), 1)
+    let account_key = to_key32(pb_bytes(signed.view_of(), 2).view_of()) ?? fail PairError { code: "401", text: "signature-mismatch" }
+    let account_signature = pb_bytes(signed.view_of(), 3)
+    let kind: u8 = if (pb_uint(details.view_of(), 5) ?? 0) == 1 { 5 } else { 0 }
+    let claim = joined([[6u8, kind], details.view_of(), a.identity.public])
+    if !xeddsa_verify(account_key, claim.view_of(), account_signature.view_of()) {
+        fail PairError { code: "401", text: "signature-mismatch" }
+    }
+    let promise = joined([[6u8, 1u8], details.view_of(), a.identity.public, account_key])
+    let device_signature = xeddsa_sign(a.identity.secret, promise.view_of(), entropy)
+    let index = pb_uint(details.view_of(), 3) ?? 0
+    let answer = Node.new("device-identity").text("key-index", "$index")
+        .with_bytes(signed_identity(details.view_of(), "", account_signature.view_of(), device_signature))
+    Paired {
+        own: device.address("jid")
+        lid: device.address("lid")
+        identity: signed_identity(details.view_of(), account_key, account_signature.view_of(), device_signature)
+        reply: Node.new("iq").jid("to", Jid.server_only()).text("type", "result").text("id", request.attr("id"))
+            .with_children([Node.new("pair-device-sign").with_children([answer])])
+    }
+}
+
+pub fn pair_error(request: Node, e: PairError) -> Node {
+    Node.new("iq").jid("to", Jid.server_only()).text("type", "error").text("id", request.attr("id"))
+        .with_children([Node.new("error").text("code", e.code).text("text", e.text)])
+}

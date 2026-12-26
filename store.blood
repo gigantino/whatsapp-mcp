@@ -1,0 +1,400 @@
+namespace wamcp
+
+priv const TABLES: [str; 15] = [
+    "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS prekeys (id INTEGER PRIMARY KEY, secret BLOB NOT NULL, uploaded INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions (addr TEXT PRIMARY KEY, record BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sender_keys (chat TEXT NOT NULL, sender TEXT NOT NULL, record BLOB NOT NULL, PRIMARY KEY (chat, sender))",
+    "CREATE TABLE IF NOT EXISTS lids (lid TEXT PRIMARY KEY, pn TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS lids_pn ON lids (pn)",
+    "CREATE TABLE IF NOT EXISTS tokens (user TEXT PRIMARY KEY, token BLOB NOT NULL, at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS contacts (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', push_name TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS messages (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, from_me INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, quoted TEXT NOT NULL, edited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, id))",
+    "CREATE INDEX IF NOT EXISTS messages_chat_at ON messages (chat, at)",
+    "CREATE INDEX IF NOT EXISTS messages_at ON messages (at)",
+    "CREATE TABLE IF NOT EXISTS reactions (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (chat, id, sender))",
+    "CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY, chat TEXT NOT NULL, body BLOB NOT NULL, at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, chat TEXT NOT NULL, arg TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '')",
+]
+
+pub struct Account {
+    pub registration: u32
+    pub noise: Pair
+    pub identity: Pair
+    pub adv: Vec<u8>
+    pub signed: Pair
+    pub signature: Vec<u8>
+}
+
+pub const SIGNED_PREKEY_ID: u32 = 1
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn t(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn b(v: [u8]) -> bsqlite.OwnedVal { bsqlite.OwnedVal.blob(v) }
+
+pub fn cell_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rows.cell(row, col) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn cell_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rows.cell(row, col) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+pub fn cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
+    if rows.cell(row, col) is .Some(v) {
+        if v.as_blob() is .Some(data) { return data.to_vec() }
+    }
+    []
+}
+
+pub fn create_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for sql in TABLES { let _ = db.exec(sql)? }
+}
+
+pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    db.set_busy_timeout(std.time.seconds(10))
+    let ready: Result<(), bsqlite.Error> = try {
+        let _ = db.exec("PRAGMA journal_mode = WAL")?
+        create_tables(mut db)?
+    }
+    match ready {
+        .Ok(_) => db
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+}
+
+pub fn put(mut db: bsqlite.Database, key: str, value: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(key), b(value)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)", args)?
+}
+
+pub fn get(mut db: bsqlite.Database, key: str) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(key)]
+    let rows = db.query_params("SELECT v FROM kv WHERE k = ?1", args)?
+    cell_blob(rows, 0, 0)
+}
+
+pub fn get_text(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    std.text.from_utf8_lossy(get(mut db, key)?.view_of())
+}
+
+priv fn random_pair() -> Pair needs { std.sys.Random } fails { std.os.Errno } {
+    let secret = std.sys.Random.bytes(32)?
+    Pair.from_secret(to_key32(secret.view_of()) ?? fail std.os.Errno { code: std.os.EIO })
+}
+
+pub fn random64() -> [u8; 64] needs { std.sys.Random } fails { std.os.Errno } {
+    let v = std.sys.Random.bytes(64)?
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 { out[i] = v[i] }
+    out
+}
+
+pub fn fresh_pair() -> Pair needs { std.sys.Random } fails { std.os.Errno } { random_pair()? }
+
+priv fn stored_pair(mut db: bsqlite.Database, key: str) -> Option<Pair> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let secret = to_key32(get(mut db, key)?.view_of()) ?? return .None
+    .Some(Pair.from_secret(secret))
+}
+
+pub fn load_account(mut db: bsqlite.Database) -> Account needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.os.Errno } {
+    if stored_pair(mut db, "identity")? is .Some(identity) {
+        let noise = stored_pair(mut db, "noise")? ?? fail bsqlite.Error.Corrupt
+        let signed = stored_pair(mut db, "signed")? ?? fail bsqlite.Error.Corrupt
+        let reg = Unpacker.new(get(mut db, "registration")?.view_of()) ?? fail bsqlite.Error.Corrupt
+        return Account {
+            registration: reg.u32() ?? fail bsqlite.Error.Corrupt
+            noise
+            identity
+            adv: get(mut db, "adv")?
+            signed
+            signature: get(mut db, "signature")?
+        }
+    }
+    let noise = random_pair()?
+    let identity = random_pair()?
+    let signed = random_pair()?
+    let message: Vec<u8> = [5]
+    for x in signed.public { message.push(x) }
+    let signature = xeddsa_sign(identity.secret, message.view_of(), random64()?)
+    let adv = std.sys.Random.bytes(32)?
+    let r = std.sys.Random.bytes(2)?
+    let registration = ((r[0].to_u32() << 8) | r[1].to_u32()) % 16380 + 1
+    let packed = Packer.new()
+    packed.u32(registration)
+    db.transaction({ mut tx =>
+        put(mut tx, "noise", noise.secret)?
+        put(mut tx, "signed", signed.secret)?
+        put(mut tx, "signature", signature)?
+        put(mut tx, "adv", adv.view_of())?
+        put(mut tx, "registration", packed.bytes.view_of())?
+        put(mut tx, "identity", identity.secret)?
+    })?
+    Account { registration, noise, identity, adv, signed, signature: signature.to_vec() }
+}
+
+pub fn forget_account(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction({ mut tx =>
+        for table in ["kv", "prekeys", "sessions", "sender_keys", "tokens", "sent", "outbox"] {
+            let _ = tx.exec("DELETE FROM $table")?
+        }
+    })?
+}
+
+pub fn make_prekeys(mut db: bsqlite.Database, count: u32) -> Vec<(u32, Pair)> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, std.os.Errno } {
+    let rows = db.query("SELECT COALESCE(MAX(id), 0) FROM prekeys")?
+    let last = cell_int(rows, 0, 0).to_u32()
+    let stored = get(mut db, "last_prekey")?
+    if !stored.is_empty() {
+        let u = Unpacker.new(stored.view_of()) ?? fail bsqlite.Error.Corrupt
+        let seen = u.u32() ?? fail bsqlite.Error.Corrupt
+        if seen > last { last = seen }
+    }
+    let made: Vec<(u32, Pair)> = []
+    for i in 0..count {
+        let id = (last + i) % 16_777_214 + 1
+        made.push((id, random_pair()?))
+    }
+    let packed = Packer.new()
+    packed.u32((last + count - 1) % 16_777_214 + 1)
+    db.transaction({ mut tx =>
+        for m in made {
+            let args = [bsqlite.OwnedVal.Int(m.0.to_i64()), b(m.1.secret)]
+            let _ = tx.exec_params("INSERT OR REPLACE INTO prekeys (id, secret, uploaded) VALUES (?1, ?2, 0)", args)?
+        }
+        put(mut tx, "last_prekey", packed.bytes.view_of())?
+    })?
+    made
+}
+
+pub fn mark_uploaded(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("UPDATE prekeys SET uploaded = 1")?
+}
+
+pub fn take_prekey(mut db: bsqlite.Database, id: u32) -> Option<Pair> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.Int(id.to_i64())]
+    let rows = db.query_params("SELECT secret FROM prekeys WHERE id = ?1", args)?
+    let secret = to_key32(cell_blob(rows, 0, 0).view_of()) ?? return .None
+    .Some(Pair.from_secret(secret))
+}
+
+pub fn drop_prekey(mut db: bsqlite.Database, id: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.Int(id.to_i64())]
+    let _ = db.exec_params("DELETE FROM prekeys WHERE id = ?1", args)?
+}
+
+pub fn load_session(mut db: bsqlite.Database, address: str) -> SessionRecord needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(address)]
+    let rows = db.query_params("SELECT record FROM sessions WHERE addr = ?1", args)?
+    if rows.is_empty() { return SessionRecord.new() }
+    SessionRecord.unpack(cell_blob(rows, 0, 0).view_of()) ?? SessionRecord.new()
+}
+
+pub fn save_session(mut db: bsqlite.Database, address: str, record: SessionRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(address), b(record.pack().view_of())]
+    let _ = db.exec_params("INSERT OR REPLACE INTO sessions (addr, record) VALUES (?1, ?2)", args)?
+}
+
+pub fn load_sender_key(mut db: bsqlite.Database, chat: str, sender: str) -> SenderKeyRecord needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(chat), t(sender)]
+    let rows = db.query_params("SELECT record FROM sender_keys WHERE chat = ?1 AND sender = ?2", args)?
+    if rows.is_empty() { return SenderKeyRecord.new() }
+    SenderKeyRecord.unpack(cell_blob(rows, 0, 0).view_of()) ?? SenderKeyRecord.new()
+}
+
+pub fn save_sender_key(mut db: bsqlite.Database, chat: str, sender: str, record: SenderKeyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(chat), t(sender), b(record.pack().view_of())]
+    let _ = db.exec_params("INSERT OR REPLACE INTO sender_keys (chat, sender, record) VALUES (?1, ?2, ?3)", args)?
+}
+
+pub fn lid_of(mut db: bsqlite.Database, pn: Jid) -> Option<Jid> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(pn.bare().to_text())]
+    let rows = db.query_params("SELECT lid FROM lids WHERE pn = ?1", args)?
+    if rows.is_empty() { return .None }
+    let found = Jid.parse(cell_text(rows, 0, 0))
+    .Some(Jid { device: pn.device, ..found })
+}
+
+pub fn pn_of(mut db: bsqlite.Database, lid: Jid) -> Option<Jid> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(lid.bare().to_text())]
+    let rows = db.query_params("SELECT pn FROM lids WHERE lid = ?1", args)?
+    if rows.is_empty() { return .None }
+    let found = Jid.parse(cell_text(rows, 0, 0))
+    .Some(Jid { device: lid.device, ..found })
+}
+
+pub fn shown(mut db: bsqlite.Database, jid: Jid) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let own = jid.bare()
+    if own.server == LID_SERVER && pn_of(mut db, own)? is .Some(pn) { return pn.to_text() }
+    own.to_text()
+}
+
+pub fn learn_lid(mut db: bsqlite.Database, one: Jid, other: Jid) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (pn, lid) = if one.server == LID_SERVER { (other.bare(), one.bare()) } else { (one.bare(), other.bare()) }
+    if pn.server != USER_SERVER || lid.server != LID_SERVER { return }
+    if pn_of(mut db, lid)? is .Some(known) && known == pn { return }
+    let from = lid.to_text()
+    let to = pn.to_text()
+    let args = [t(from), t(to)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO lids (lid, pn) VALUES (?1, ?2)", args)?
+    for sql in [
+        "UPDATE OR REPLACE messages SET chat = ?2 WHERE chat = ?1",
+        "UPDATE messages SET sender = ?2 WHERE sender = ?1",
+        "UPDATE OR REPLACE reactions SET chat = ?2 WHERE chat = ?1",
+        "UPDATE OR REPLACE reactions SET sender = ?2 WHERE sender = ?1",
+        "UPDATE OR IGNORE chats SET jid = ?2 WHERE jid = ?1",
+        "UPDATE OR IGNORE contacts SET jid = ?2 WHERE jid = ?1",
+    ] {
+        let _ = db.exec_params(sql, args)?
+    }
+    let stale = [t(from)]
+    let _ = db.exec_params("DELETE FROM chats WHERE jid = ?1", stale)?
+    let _ = db.exec_params("DELETE FROM contacts WHERE jid = ?1", stale)?
+}
+
+pub fn name_contact(mut db: bsqlite.Database, jid: Jid, name: str, push_name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name.is_empty() && push_name.is_empty() { return }
+    let args = [t(shown(mut db, jid)?), t(name), t(push_name)]
+    let _ = db.exec_params("INSERT INTO contacts (jid, name, push_name) VALUES (?1, ?2, ?3) ON CONFLICT (jid) DO UPDATE SET name = CASE WHEN ?2 = '' THEN name ELSE ?2 END, push_name = CASE WHEN ?3 = '' THEN push_name ELSE ?3 END", args)?
+}
+
+pub struct Stamp {
+    pub chat: Jid
+    pub sender: Jid
+    pub id: str
+    pub from_me: bool
+    pub at: i64
+}
+
+pub fn touch_chat(mut db: bsqlite.Database, chat: str, at: i64, unread: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(chat), bsqlite.OwnedVal.Int(at), bsqlite.OwnedVal.Int(unread)]
+    let _ = db.exec_params("INSERT INTO chats (jid, last_at, unread) VALUES (?1, ?2, ?3) ON CONFLICT (jid) DO UPDATE SET last_at = MAX(last_at, ?2), unread = CASE WHEN ?3 = 0 THEN 0 ELSE unread + ?3 END", args)?
+}
+
+pub fn save_message(mut db: bsqlite.Database, stamp: Stamp, body: Body, live: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let chat = shown(mut db, stamp.chat)?
+    let sender = shown(mut db, stamp.sender)?
+    match body.change {
+        .Reaction(target) => {
+            if body.text.is_empty() {
+                let gone = [t(chat), t(target), t(sender)]
+                let _ = db.exec_params("DELETE FROM reactions WHERE chat = ?1 AND id = ?2 AND sender = ?3", gone)?
+            } else {
+                let args = [t(chat), t(target), t(sender), t(body.text)]
+                let _ = db.exec_params("INSERT OR REPLACE INTO reactions (chat, id, sender, emoji) VALUES (?1, ?2, ?3, ?4)", args)?
+            }
+        }
+        .Edit(target) => {
+            let args = [t(chat), t(target), t(body.text), t(sender)]
+            let _ = db.exec_params("UPDATE messages SET text = ?3, edited = 1 WHERE chat = ?1 AND id = ?2 AND sender = ?4", args)?
+        }
+        .Delete(target) => {
+            let args = [t(chat), t(target), t(sender), bsqlite.OwnedVal.bool(stamp.chat.is_group())]
+            let _ = db.exec_params("UPDATE messages SET kind = 'deleted', text = '' WHERE chat = ?1 AND id = ?2 AND (sender = ?3 OR ?4)", args)?
+        }
+        .New => {
+            let args = [
+                t(chat), t(stamp.id), t(sender), bsqlite.OwnedVal.bool(stamp.from_me), bsqlite.OwnedVal.Int(stamp.at),
+                t(body.kind), t(body.text), t(body.quoted),
+            ]
+            let added = db.exec_params("INSERT OR IGNORE INTO messages (chat, id, sender, from_me, at, kind, text, quoted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", args)?
+            if live && added > 0 { touch_chat(mut db, chat, stamp.at, if stamp.from_me { 0 } else { 1 })? }
+        }
+    }
+}
+
+pub fn remember_sent(mut db: bsqlite.Database, id: str, chat: str, body: [u8], at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(id), t(chat), b(body), bsqlite.OwnedVal.Int(at)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO sent (id, chat, body, at) VALUES (?1, ?2, ?3, ?4)", args)?
+    let old = [bsqlite.OwnedVal.Int(at - 604_800)]
+    let _ = db.exec_params("DELETE FROM sent WHERE at < ?1", old)?
+}
+
+pub fn recall_sent(mut db: bsqlite.Database, id: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(id)]
+    let rows = db.query_params("SELECT chat, body FROM sent WHERE id = ?1", args)?
+    if rows.is_empty() { return .None }
+    .Some((cell_text(rows, 0, 0), cell_blob(rows, 0, 1)))
+}
+
+pub struct Job { pub seq: i64, pub kind: str, pub chat: str, pub arg: str, pub text: str, pub at: i64 }
+
+pub fn add_job(mut db: bsqlite.Database, kind: str, chat: str, arg: str, text: str, at: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(kind), t(chat), t(arg), t(text), bsqlite.OwnedVal.Int(at)]
+    let _ = db.exec_params("INSERT INTO outbox (kind, chat, arg, text, at, state) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting')", args)?
+    db.last_insert_rowid()
+}
+
+pub fn next_job(mut db: bsqlite.Database) -> Option<Job> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT seq, kind, chat, arg, text, at FROM outbox WHERE state = 'waiting' ORDER BY kind = 'history', seq LIMIT 1")?
+    if rows.is_empty() { return .None }
+    .Some(Job {
+        seq: cell_int(rows, 0, 0)
+        kind: cell_text(rows, 0, 1)
+        chat: cell_text(rows, 0, 2)
+        arg: cell_text(rows, 0, 3)
+        text: cell_text(rows, 0, 4)
+        at: cell_int(rows, 0, 5)
+    })
+}
+
+pub fn finish_job(mut db: bsqlite.Database, seq: i64, state: str, result: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.Int(seq), t(state), t(result)]
+    let _ = db.exec_params("UPDATE outbox SET state = ?2, result = ?3, text = '' WHERE seq = ?1 AND state IN ('waiting', 'running')", args)?
+}
+
+pub fn start_job(mut db: bsqlite.Database, seq: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.Int(seq)]
+    db.exec_params("UPDATE outbox SET state = 'running' WHERE seq = ?1 AND state = 'waiting'", args)? > 0
+}
+
+pub fn job_state(mut db: bsqlite.Database, seq: i64) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.Int(seq)]
+    let rows = db.query_params("SELECT state, result FROM outbox WHERE seq = ?1", args)?
+    (cell_text(rows, 0, 0), cell_text(rows, 0, 1))
+}
+
+pub fn save_token(mut db: bsqlite.Database, user: Jid, token: [u8], at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let owner = user.bare()
+    if owner.server == USER_SERVER && lid_of(mut db, owner)? is .Some(lid) { owner = lid }
+    let args = [t(owner.to_text()), b(token), bsqlite.OwnedVal.Int(at)]
+    let _ = db.exec_params("INSERT INTO tokens (user, token, at) VALUES (?1, ?2, ?3) ON CONFLICT (user) DO UPDATE SET token = ?2, at = ?3 WHERE ?3 >= at", args)?
+}
+
+pub fn token_for(mut db: bsqlite.Database, user: Jid, since: i64) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(user.bare().to_text()), bsqlite.OwnedVal.Int(since)]
+    let rows = db.query_params("SELECT token FROM tokens WHERE user = ?1 AND at >= ?2", args)?
+    cell_blob(rows, 0, 0)
+}
+
+pub fn drop_sessions(mut db: bsqlite.Database, user: Jid) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for j in [user.bare(), lid_of(mut db, user)? ?? user.bare()] {
+        let base = j.bare().signal_address()
+        let args = [t(base[0..base.len() - 1])]
+        let _ = db.exec_params("DELETE FROM sessions WHERE substr(addr, 1, length(?1)) = ?1", args)?
+    }
+}
+
+pub fn crypt_address(mut db: bsqlite.Database, jid: Jid) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let own = jid.signal_address()
+    if jid.server != USER_SERVER { return own }
+    let lid = lid_of(mut db, jid)? ?? return own
+    let better = lid.signal_address()
+    let args = [t(own), t(better)]
+    let _ = db.exec_params("UPDATE OR IGNORE sessions SET addr = ?2 WHERE addr = ?1", args)?
+    let _ = db.exec_params("UPDATE OR IGNORE sender_keys SET sender = ?2 WHERE sender = ?1", args)?
+    better
+}
+
+pub fn name_chat(mut db: bsqlite.Database, chat: Jid, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name.is_empty() { return }
+    let args = [t(chat.to_text()), t(name)]
+    let _ = db.exec_params("INSERT INTO chats (jid, name) VALUES (?1, ?2) ON CONFLICT (jid) DO UPDATE SET name = ?2", args)?
+}

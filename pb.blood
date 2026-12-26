@@ -1,0 +1,63 @@
+namespace wamcp
+
+pub const BIG_MESSAGE: proto.Options = proto.Options { max_message_bytes: 268_435_456, max_fields: 16_777_216, discard_unknown: true }
+
+pub fn pb_list(data: [u8], wanted: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    try {
+        let r = proto.Reader.new(data, BIG_MESSAGE)?
+        while r.next(data)? is .Some(f) {
+            if f.number().to_u64() == wanted && f.wire() is .LengthDelimited { out.push(f.payload(data).to_vec()) }
+        }
+    } catch {
+        proto.Error { .. } => {}
+    }
+    out
+}
+
+pub fn pb_find(data: [u8], wanted: u64) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = .None
+    try {
+        let r = proto.Reader.new(data, BIG_MESSAGE)?
+        while r.next(data)? is .Some(f) {
+            if f.number().to_u64() == wanted && f.wire() is .LengthDelimited { out = .Some(f.payload(data).to_vec()) }
+        }
+    } catch {
+        proto.Error { .. } => return .None
+    }
+    out
+}
+
+pub fn pb_bytes(data: [u8], wanted: u64) -> Vec<u8> { pb_find(data, wanted) ?? [] }
+
+pub fn pb_text(data: [u8], wanted: u64) -> str {
+    if pb_find(data, wanted) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+}
+
+pub fn pb_uint(data: [u8], wanted: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    try {
+        let r = proto.Reader.new(data, BIG_MESSAGE)?
+        while r.next(data)? is .Some(f) {
+            if f.number().to_u64() == wanted && f.wire() is .Varint { out = .Some(r.uint64(data, f)?) }
+        }
+    } catch {
+        proto.Error { .. } => return .None
+    }
+    out
+}
+
+pub fn pb_double(data: [u8], wanted: u64) -> f64 {
+    let out: f64 = 0.0
+    try {
+        let r = proto.Reader.new(data, BIG_MESSAGE)?
+        while r.next(data)? is .Some(f) {
+            if f.number().to_u64() == wanted && f.wire() is .Fixed64 { out = r.double(data, f)? }
+        }
+    } catch {
+        proto.Error { .. } => {}
+    }
+    out
+}
+
+pub fn pb_flag(data: [u8], wanted: u64) -> bool { (pb_uint(data, wanted) ?? 0) != 0 }

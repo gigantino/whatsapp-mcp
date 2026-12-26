@@ -1,0 +1,57 @@
+namespace wamcp
+
+pub fn xeddsa_sign(secret: [u8; 32], message: [u8], entropy: [u8; 64]) -> [u8; 64] {
+    let wide: [u8; 64] = [0; 64]
+    for i in 0..32 { wide[i] = secret[i] }
+    let scalar: [u8; 32] = [0; 32]
+    ed_clamp_scalar(wide, mut scalar)
+    let point = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(scalar, mut point)
+    let public = ed_encode_with_inv(point, fe_invert(point.z))
+    let prefix: [u8; 32] = [0xff; 32]
+    prefix[0] = 0xfe
+    let nonce_hash = std.crypto.Sha512.new()
+    nonce_hash.update(prefix)
+    nonce_hash.update(scalar)
+    nonce_hash.update(message)
+    nonce_hash.update(entropy)
+    let nonce: [u8; 32] = [0; 32]
+    ed_reduce_64(nonce_hash.finish(), mut nonce)
+    let commitment = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(nonce, mut commitment)
+    let encoded = ed_encode_with_inv(commitment, fe_invert(commitment.z))
+    let challenge_hash = std.crypto.Sha512.new()
+    challenge_hash.update(encoded)
+    challenge_hash.update(public)
+    challenge_hash.update(message)
+    let challenge: [u8; 32] = [0; 32]
+    ed_reduce_64(challenge_hash.finish(), mut challenge)
+    let response: [u8; 32] = [0; 32]
+    ed_mul_add_mod_l(nonce, challenge, scalar, mut response)
+    let signature: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        signature[i] = encoded[i]
+        signature[32 + i] = response[i]
+    }
+    signature[63] = (signature[63] & 0x7f) | (public[31] & 0x80)
+    std.mem.volatile_zero(mut wide)
+    std.mem.volatile_zero(mut scalar)
+    std.mem.volatile_zero(mut nonce)
+    signature
+}
+
+pub fn xeddsa_verify(public: [u8; 32], message: [u8], signature: [u8]) -> bool {
+    if signature.len() != 64 { return false }
+    let u: [u64; 4] = [
+        std.bytes.load_u64_le(public, 0),
+        std.bytes.load_u64_le(public, 8),
+        std.bytes.load_u64_le(public, 16),
+        std.bytes.load_u64_le(public, 24) & 0x7fffffffffffffff,
+    ]
+    let edwards = ed_pack(fe_mul(fe_sub(u, FE_ONE), fe_invert(fe_add(u, FE_ONE))))
+    edwards[31] = (edwards[31] & 0x7f) | (signature[63] & 0x80)
+    let plain: [u8; 64] = [0; 64]
+    for i in 0..64 { plain[i] = signature[i] }
+    plain[63] = plain[63] & 0x7f
+    std.crypto.ed25519_verify_bytes(edwards, message, plain) is .Valid
+}

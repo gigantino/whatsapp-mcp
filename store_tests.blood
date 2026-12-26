@@ -1,0 +1,92 @@
+namespace wamcp
+
+priv fn stamp(chat: str, sender: str, id: str, from_me: bool, at: i64) -> Stamp {
+    Stamp { chat: Jid.parse(chat), sender: Jid.parse(sender), id: id.clone(), from_me, at }
+}
+
+priv fn said(text: str) -> Body { read_body(text_message(text, "", "", "").view_of()) ?? Body { kind: "", text: "", quoted: "", change: .New } }
+
+test "an account is created once and survives reloading" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let first = load_account(mut db)?
+        let again = load_account(mut db)?
+        assert first.identity.public == again.identity.public
+        assert first.registration == again.registration
+        let keys = make_prekeys(mut db, 5)?
+        assert keys[0].0 == 1
+        drop_prekey(mut db, 5)?
+        assert make_prekeys(mut db, 2)?[0].0 == 6
+        assert (take_prekey(mut db, 3)? ?? fresh_pair()?).public == keys[2].1.public
+        assert take_prekey(mut db, 5)? is .None
+    }
+}
+
+test "a chat keyed by hidden id moves to its phone number once that is known" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        save_message(mut db, stamp("77@lid", "77:3@lid", "A1", false, 100), said("ciao"), true)?
+        name_contact(mut db, Jid.parse("77@lid"), "", "Luca")?
+        learn_lid(mut db, Jid.parse("41790000000@s.whatsapp.net"), Jid.parse("77@lid"))?
+        save_message(mut db, stamp("77@lid", "77@lid", "A2", false, 110), said("ci sei?"), true)?
+        let rows = db.query("SELECT chat, sender FROM messages ORDER BY at")?
+        assert rows.len() == 2
+        assert cell_text(rows, 0, 0) == "41790000000@s.whatsapp.net"
+        assert cell_text(rows, 0, 1) == cell_text(rows, 1, 1)
+        let chats = db.query("SELECT jid, unread, last_at FROM chats")?
+        assert chats.len() == 1
+        assert cell_int(chats, 0, 1) == 2 && cell_int(chats, 0, 2) == 110
+        assert cell_text(db.query("SELECT push_name FROM contacts")?, 0, 0) == "Luca"
+    }
+}
+
+test "edits and deletions only touch the sender's own message in a direct chat" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let chat = "41790000000@s.whatsapp.net"
+        save_message(mut db, stamp(chat, "me@s.whatsapp.net", "M", true, 1), said("mine"), true)?
+        save_message(mut db, stamp(chat, chat, "X", false, 2), Body { change: .Delete("M"), ..said("") }, true)?
+        save_message(mut db, stamp(chat, chat, "Y", false, 3), Body { change: .Edit("M"), ..said("changed") }, true)?
+        assert cell_text(db.query("SELECT text FROM messages WHERE id = 'M'")?, 0, 0) == "mine"
+        save_message(mut db, stamp(chat, "me@s.whatsapp.net", "Z", true, 4), Body { change: .Edit("M"), ..said("better") }, true)?
+        assert cell_text(db.query("SELECT text FROM messages WHERE id = 'M'")?, 0, 0) == "better"
+    }
+}
+
+test "a message is picked up once" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let seq = add_job(mut db, "send", "1@s.whatsapp.net", "", "hello", 1000)?
+        let .Some(job) = next_job(mut db)? else { assert false; return }
+        assert job.seq == seq && job.text == "hello"
+        assert start_job(mut db, seq)?
+        assert !start_job(mut db, seq)?
+        assert next_job(mut db)? is .None
+        finish_job(mut db, seq, "done", "ID")?
+        assert job_state(mut db, seq)? == ("done", "ID")
+    }
+}
+
+test "a chat search also finds people without a chat, once" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        name_contact(mut db, Jid.parse("1@s.whatsapp.net"), "Anna Rossi", "")?
+        name_contact(mut db, Jid.parse("2@s.whatsapp.net"), "", "Annalisa")?
+        name_chat(mut db, Jid.parse("1@s.whatsapp.net"), "")?
+        name_chat(mut db, Jid.parse("2@s.whatsapp.net"), "Annalisa")?
+        name_contact(mut db, Jid.parse("3@s.whatsapp.net"), "Joanna", "")?
+        assert chat_rows(mut db, "anna", 30)?.len() == 3
+        assert chat_rows(mut db, "anna", 2)?.len() == 2
+        assert chat_rows(mut db, "", 30)?.len() == 1
+    }
+}

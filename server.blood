@@ -1,0 +1,74 @@
+namespace wamcp
+
+@derive(std.Json)
+priv struct Peek { method: str = "" }
+
+pub struct Answer { pub status: u16, pub body: Vec<u8> }
+
+priv fn drain(mut s: mcp.Session) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in s.take_outbound() {
+        if !out.is_empty() { out.push('\n') }
+        out.push_bytes(m.bytes.view_of())
+    }
+    out
+}
+
+pub fn answer_mcp(mut db: bsqlite.Database, body: [u8], version: str) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, mcp.Error } {
+    let config = mcp.Session.Config { instructions: .Some(GUIDE.clone()), ..mcp.Session.Config.new("whatsapp", "0.1.0") }
+    let session = mcp.Session.new(config, catalog()?)?
+    let peek = std.json.decode_bytes<Peek>(body) ?? Peek {}
+    if peek.method != "initialize" && version != "2026-07-28" {
+        let spoken = if version == "2025-11-25" { version } else { "2025-06-18" }
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$spoken\",\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"1\"}}}"
+        let _ = session.feed(std.bytes.of_str(hello))
+        let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        let _ = session.take_outbound()
+    }
+    if session.feed(body) is .Some(.CallTool(call)) {
+        let result = try { use_tool(mut db, call)? } catch {
+            std.json.Bad { .. } => mcp.Tool.Result.error("The arguments don't fit this tool")
+            e => fail e
+        }
+        let _ = session.reply_tool(call.id, result)
+    }
+    let out = drain(mut session)
+    Answer { status: if out.is_empty() { 202 } else { 200 }, body: out }
+}
+
+priv fn close_shared(move m: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
+    let db = std.sync.Mutex.into_inner(move m)
+    bsqlite.Database.close(move db)
+}
+
+pub layer Service(move store: bsqlite.Database, token: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let shared: std.sync.Mutex<bsqlite.Database> = std.sync.Mutex.new(move store)
+    defer close_shared(move shared)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/mcp", 0)?
+        b.add(http.Method.Get, "/health", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        if req.route_id() == 2 { return http.Response.text(200, "ok") }
+        if req.header("origin") is .Some(_) { return http.Response.text(403, "Browsers can't use this address") }
+        let given = req.bearer() ?? ""
+        let want = std.crypto.sha256(std.bytes.of_str(token))
+        if !std.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(given)), want) {
+            return http.Response.text(401, "Wrong or missing token").with_header("WWW-Authenticate", "Bearer")
+        }
+        let version = req.header("mcp-protocol-version") ?? ""
+        let answer: Option<Answer> = shared.with { mut db =>
+            try { .Some(answer_mcp(mut db, req.body_bytes(), version)?) } catch {
+                mcp.Error { message, .. } => { log("mcp: $message"); .None }
+                e => { log("database: $e"); .None }
+            }
+        }
+        match answer {
+            .Some(a) => if a.status == 202 { http.Response.status(202) } else { http.Response.bytes(200, a.body.clone()).with_content_type("application/json") }
+            .None => http.Response.text(500, "The server could not answer")
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace wamcp
+
+priv struct Setup { data: str, bind: u32, port: u16 }
+
+priv fn setup() -> Option<Setup> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = std.sys.Env.var("WHATSAPP_DATA") ?? "$home/.local/share/whatsapp-mcp"
+    let address = std.sys.Env.var("WHATSAPP_BIND") ?? "127.0.0.1"
+    let bind = match http.parse_ip(address) { .Some(.V4 { addr }) => addr, _ => return .None }
+    let port = (std.num.parse_u64(std.sys.Env.var("WHATSAPP_PORT") ?? "8790") ?? return .None).to_u16()
+    .Some(Setup { data, bind, port })
+}
+
+priv fn read_token(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? return ""
+    raw.trim().clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), std.tasks.PoolTasks } {
+        let .Some(s) = setup() else { log("WHATSAPP_BIND or WHATSAPP_PORT is not valid"); return 2 }
+        let command = std.sys.Env.arg(0) ?? ""
+        if command == "login" { return login("${s.data}/whatsapp.db") }
+        if command != "serve" { log("usage: whatsapp-mcp serve | login"); return 2 }
+        let token = read_token("${s.data}/token")
+        if token.len() < 32 { log("the token file is missing or too short"); return 2 }
+        let path = "${s.data}/whatsapp.db"
+        try {
+            let web_db = open_store(path)?
+            provide { Service(move web_db, token) } {
+                scope {
+                    let engine = fork {
+                        try {
+                            let engine_db = open_store(path)?
+                            defer bsqlite.Database.close(move engine_db)
+                            run_engine(mut engine_db, Endpoint {}, .None)?
+                        } catch {
+                            std.os.Errno { code } => log("system error $code")
+                            e => log("database error: $e")
+                        }
+                        std.sys.Process.exit(1)
+                    }
+                    defer std.tasks.Task.cancel(move engine)
+                    let options = http.ServeOptions { addr: s.bind, config: http.Config { max_body: 2_097_152 } }
+                    http.serve_with(s.port, options, |_ms: u64| -> http.TickAction { .Continue })?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { log("could not serve: $path $kind"); 1 }
+            _ => { log("could not start"); 1 }
+        }
+    }
+}

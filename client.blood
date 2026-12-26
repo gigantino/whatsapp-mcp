@@ -1,0 +1,514 @@
+namespace wamcp
+
+pub enum Ending { Again, LoggedOut(str), Halted(str) }
+
+pub struct Client {
+    pub link: Link
+    pub account: Account
+    pub own: Jid
+    pub lid: Jid
+    pub ending: Option<Ending>
+    pub ready: bool
+    queue: Vec<Node>
+    prefix: str
+    count: u64
+    retries: Map<str, u64>
+    resends: Map<str, u64>
+    codes: Vec<str>
+    code_until: u64
+    heard_at: u64
+    ping_at: u64
+}
+
+priv enum Verdict { Good, Retry(bool), Nack(u32) }
+
+priv struct Origin { chat: Jid, sender: Jid, from_me: bool }
+
+pub fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+pub fn Client.start(move link: Link, move account: Account, own: Jid, lid: Jid, prefix: str) -> Client needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Client {
+        link, account, own: own.clone(), lid: lid.clone(), ending: .None, ready: false, queue: [], prefix: prefix.clone(), count: 0
+        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND
+    }
+}
+
+pub fn Client.close(move c: Client) needs { Online } {
+    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _ } = move c
+    Link.shut(move link)
+}
+
+pub fn Client.next_id(mut c: Client) -> str {
+    c.count += 1
+    "${c.prefix}${c.count}"
+}
+
+pub fn Client.is_me(c: Client, who: Jid) -> bool {
+    !who.user.is_empty() && (who.user == c.own.user || who.user == c.lid.user)
+}
+
+pub fn Client.is_this_device(c: Client, who: Jid) -> bool {
+    c.is_me(who) && who.device == c.own.device
+}
+
+pub fn Client.answer_to(mut c: Client, id: str) -> Node needs { Online } fails { LinkError } {
+    let until = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < until {
+        let .Some(node) = c.link.next(until)? else { break }
+        c.heard_at = std.sys.Clock.now()
+        if (node.tag == "iq" || node.tag == "ack") && node.attr("id") == id { return node }
+        let over = node.tag == "stream:error" || node.tag == "failure"
+        c.queue.push(node)
+        if over { fail .Closed }
+    }
+    fail .Silent
+}
+
+pub fn Client.ask(mut c: Client, space: str, kind: str, to: Jid, move content: Vec<Node>) -> Node needs { Online } fails { LinkError } {
+    let id = c.next_id()
+    c.link.send(Node.new("iq").text("id", id).text("xmlns", space).text("type", kind).jid("to", to).with_children(content))?
+    let reply = c.answer_to(id)?
+    if reply.attr("type") == "error" {
+        let e = reply.child("error") ?? Node.new("error")
+        fail LinkError.Refused("${e.attr("code")} ${e.attr("text")}".trim())
+    }
+    reply
+}
+
+pub fn Client.step(mut c: Client, mut db: bsqlite.Database, patience: u64) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    if !c.queue.is_empty() {
+        if (try c.queue.remove(0)) is .Ok(node) { c.handle(mut db, node)? }
+        return
+    }
+    let now = std.sys.Clock.now()
+    if c.link.next(now + patience)? is .Some(node) {
+        c.heard_at = std.sys.Clock.now()
+        c.handle(mut db, node)?
+    }
+    c.tick(mut db)?
+}
+
+priv fn Client.tick(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error } {
+    let now = std.sys.Clock.now()
+    if c.code_until > 0 && now > c.code_until { c.show_code(mut db, 20)? }
+    if now > c.ping_at {
+        c.ping_at = now + 25 * SECOND
+        let id = c.next_id()
+        c.link.send(Node.new("iq").text("id", id).text("xmlns", "w:p").text("type", "get").jid("to", Jid.server_only()))?
+    }
+    if now > c.heard_at + 90 * SECOND { fail .Silent }
+}
+
+priv fn Client.show_code(mut c: Client, mut db: bsqlite.Database, seconds: u64) needs { Online } fails { bsqlite.Error } {
+    let code = try { c.codes.remove(0)? } catch {
+        std.NotFound {} => {
+            put(mut db, "qr", "")?
+            c.code_until = 0
+            c.ending = .Some(.Again)
+            return
+        }
+    }
+    put(mut db, "qr", std.bytes.of_str(code))?
+    c.code_until = std.sys.Clock.now() + seconds * SECOND
+}
+
+priv fn Client.handle(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    match node.tag {
+        "iq" => c.handle_iq(mut db, node)?
+        "success" => c.handle_success(mut db, node)?
+        "failure" => {
+            let reason = node.attr("reason")
+            c.ending = .Some(match reason {
+                "401" | "403" | "406" => .LoggedOut("WhatsApp ended this login (code $reason)")
+                "402" => .Halted("WhatsApp put a temporary limit on this account")
+                "405" => .Halted("WhatsApp says this client version is too old")
+                "500" | "503" => .Again
+                _ => .Halted("WhatsApp refused the connection (code $reason)")
+            })
+        }
+        "stream:error" => {
+            let conflict = node.child("conflict") ?? Node.new("none")
+            let kind = conflict.attr("type")
+            c.ending = .Some(if node.attr("code") == "401" && kind == "device_removed" {
+                .LoggedOut("This device was removed from the phone's linked devices")
+            } else if kind == "replaced" {
+                .Halted("Another copy of this server took over the connection")
+            } else {
+                .Again
+            })
+        }
+        "message" => c.handle_message(mut db, node)?
+        "receipt" => c.handle_receipt(mut db, node)?
+        "notification" => c.handle_notification(mut db, node)?
+        "call" => c.acknowledge(node, 0)?
+        _ => {}
+    }
+}
+
+priv fn Client.handle_iq(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    if node.child("pair-device") is .Some(offer) {
+        c.link.send(Node.new("iq").jid("to", node.address("from")).text("id", node.attr("id")).text("type", "result"))?
+        c.codes = []
+        for r in offer.children() {
+            if r.tag == "ref" { c.codes.push(qr_text(c.account, r.bytes().view_of())) }
+        }
+        c.show_code(mut db, 60)?
+        return
+    }
+    if node.child("pair-success") is .Some(_) {
+        let entropy = random64()?
+        let paired = accept_pairing(c.account, node, entropy) catch {
+            e => {
+                log("pairing refused: ${e.text}")
+                c.link.send(pair_error(node, e))?
+                c.ending = .Some(.Again)
+                return
+            }
+        }
+        db.transaction({ mut tx =>
+            put(mut tx, "own", std.bytes.of_str(paired.own.to_text()))?
+            put(mut tx, "lid", std.bytes.of_str(paired.lid.to_text()))?
+            put(mut tx, "device_identity", paired.identity.view_of())?
+            put(mut tx, "qr", "")?
+            learn_lid(mut tx, paired.own, paired.lid)?
+        })?
+        c.codes = []
+        c.code_until = 0
+        c.link.send(paired.reply)?
+        log("linked to the phone")
+        return
+    }
+    if node.attr("type") == "get" && node.attr("xmlns") == "urn:xmpp:ping" {
+        c.link.send(Node.new("iq").jid("to", Jid.server_only()).text("id", node.attr("id")).text("type", "result"))?
+    }
+}
+
+priv fn Client.handle_success(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let lid = node.address("lid")
+    if !lid.user.is_empty() && lid != c.lid {
+        c.lid = lid.clone()
+        put(mut db, "lid", std.bytes.of_str(lid.to_text()))?
+        learn_lid(mut db, c.own, lid)?
+    }
+    let reply = c.ask("encrypt", "get", Jid.server_only(), [Node.new("count")])?
+    let left = (reply.child("count") ?? Node.new("count")).number("value")
+    if left < 5 { c.upload_prekeys(mut db, if left == 0 { 812 } else { 50 })? }
+    let _ = c.ask("passive", "set", Jid.server_only(), [Node.new("active")])?
+    put(mut db, "state", "linked")?
+    let _ = add_job(mut db, "names", "", "", "", now_s())?
+    c.ready = true
+    log("connected")
+    try { c.refresh_groups(mut db)? } catch {
+        LinkError.Refused(why) => log("group list refused: $why")
+        e => fail e
+    }
+}
+
+priv fn key_node(tag: str, id: u32, public: [u8; 32], signature: [u8]) -> Node {
+    let parts: Vec<Node> = [Node.new("id").with_bytes(be_bytes(id, 3)), Node.new("value").with_bytes(public.to_vec())]
+    if !signature.is_empty() { parts.push(Node.new("signature").with_bytes(signature.to_vec())) }
+    Node.new(tag).with_children(parts)
+}
+
+priv fn Client.upload_prekeys(mut c: Client, mut db: bsqlite.Database, count: u32) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let keys: Vec<Node> = []
+    for k in make_prekeys(mut db, count)? { keys.push(key_node("key", k.0, k.1.public, "")) }
+    let content: Vec<Node> = [
+        Node.new("registration").with_bytes(be_bytes(c.account.registration, 4)),
+        Node.new("type").with_bytes([5u8]),
+        Node.new("identity").with_bytes(c.account.identity.public.to_vec()),
+        Node.new("list").with_children(keys),
+        key_node("skey", SIGNED_PREKEY_ID, c.account.signed.public, c.account.signature.view_of()),
+    ]
+    let _ = c.ask("encrypt", "set", Jid.server_only(), content)?
+    mark_uploaded(mut db)?
+}
+
+priv fn learn_group(mut db: bsqlite.Database, g: Node) needs { std.sys.Fs } fails { bsqlite.Error } {
+    name_chat(mut db, Jid.new(g.attr("id"), GROUP_SERVER), g.attr("subject"))?
+    for p in g.children() {
+        if p.tag != "participant" { continue }
+        let who = p.address("jid")
+        learn_lid(mut db, who, p.address("phone_number"))?
+        learn_lid(mut db, who, p.address("lid"))?
+    }
+}
+
+priv fn Client.refresh_groups(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error } {
+    let ask = Node.new("participating").with_children([Node.new("participants"), Node.new("description")])
+    let reply = c.ask("w:g2", "get", Jid.new("", GROUP_SERVER), [ask])?
+    let groups = reply.child("groups") ?? return
+    db.transaction({ mut tx =>
+        for g in groups.children() { if g.tag == "group" { learn_group(mut tx, g)? } }
+    })?
+}
+
+pub fn Client.group_info(mut c: Client, mut db: bsqlite.Database, group: Jid) -> Node needs { Online } fails { LinkError, bsqlite.Error } {
+    let reply = c.ask("w:g2", "get", group, [Node.new("query").text("request", "interactive")])?
+    let info = reply.child("group") ?? fail LinkError.Refused("no group details")
+    learn_group(mut db, info)?
+    info
+}
+
+priv fn copy_route(node: Node, move out: Node) -> Node {
+    let r = out.jid("to", node.address("from"))
+    for key in ["participant", "recipient"] {
+        if !node.attr(key).is_empty() { r = r.jid(key, node.address(key)) }
+    }
+    r
+}
+
+priv fn Client.acknowledge(mut c: Client, node: Node, problem: u32) needs { Online } fails { LinkError } {
+    let out = copy_route(node, Node.new("ack").text("class", node.tag).text("id", node.attr("id")))
+    if node.tag != "message" && !node.attr("type").is_empty() { out = out.text("type", node.attr("type")) }
+    if problem != 0 { out = out.text("error", "$problem") }
+    c.link.send(out)?
+}
+
+priv fn plain_server(j: Jid) -> Jid {
+    if j.server == HOSTED_SERVER { return Jid { server: USER_SERVER.clone(), ..j.clone() } }
+    if j.server == HOSTED_LID_SERVER { return Jid { server: LID_SERVER.clone(), ..j.clone() } }
+    j.clone()
+}
+
+priv fn Client.origin(c: Client, node: Node) -> (Origin, Jid, Jid) {
+    let from = plain_server(node.address("from"))
+    if from.is_group() || from.server == BROADCAST_SERVER {
+        let sender = plain_server(node.address("participant"))
+        let other = node.address(if sender.server == LID_SERVER { "participant_pn" } else { "participant_lid" })
+        return (Origin { chat: from, sender: sender.clone(), from_me: c.is_me(sender) }, sender, other)
+    }
+    if c.is_me(from) {
+        let to = node.address("recipient")
+        let chat = if to.user.is_empty() { from.bare() } else { to.bare() }
+        let other = node.address(if chat.server == LID_SERVER { "peer_recipient_pn" } else { "peer_recipient_lid" })
+        return (Origin { chat: chat.clone(), sender: from, from_me: true }, chat, other)
+    }
+    let other = node.address(if from.server == LID_SERVER { "sender_pn" } else { "sender_lid" })
+    (Origin { chat: from.bare(), sender: from.clone(), from_me: false }, from, other)
+}
+
+priv fn unpadded(move data: Vec<u8>) -> Vec<u8> fails { SignalError } {
+    if data.is_empty() { fail .BadMessage }
+    let n = data[data.len() - 1].to_u64()
+    if n == 0 || n > data.len() { fail .BadMessage }
+    data.view_of()[0..data.len() - n].to_vec()
+}
+
+priv fn Client.open_direct(c: Client, mut db: bsqlite.Database, address: str, prekey: bool, data: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { SignalError, bsqlite.Error, std.os.Errno } {
+    let record = load_session(mut db, address)?
+    if !prekey {
+        let plain = record.decrypt(data, fresh_pair()?)?
+        save_session(mut db, address, record)?
+        return unpadded(plain)?
+    }
+    let e = PreKeyEnvelope.parse(data)?
+    if !record.has_base(e.base) {
+        let once: Option<Pair> = .None
+        if e.prekey_id is .Some(id) {
+            once = take_prekey(mut db, id)?
+            if once is .None { fail .UnknownPreKey }
+        }
+        if e.signed_id != SIGNED_PREKEY_ID { fail .UnknownPreKey }
+        record.adopt(Session.accept(c.account.identity, c.account.signed, once, e)?)
+    }
+    let plain = record.decrypt(e.message.view_of(), fresh_pair()?)?
+    save_session(mut db, address, record)?
+    if e.prekey_id is .Some(id) { drop_prekey(mut db, id)? }
+    unpadded(plain)?
+}
+
+priv fn open_group(mut db: bsqlite.Database, chat: str, address: str, data: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { SignalError, bsqlite.Error } {
+    let record = load_sender_key(mut db, chat, address)?
+    let plain = record.decrypt(data)?
+    save_sender_key(mut db, chat, address, record)?
+    unpadded(plain)?
+}
+
+priv fn Client.absorb(c: Client, mut db: bsqlite.Database, node: Node, origin: Origin, address: str, plain: [u8], mut replies: Vec<Node>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let shared = origin.chat.is_group() || origin.chat.server == BROADCAST_SERVER
+    if shared && pb_find(plain, 2) is .Some(skdm) {
+        let chat = origin.chat.to_text()
+        let record = load_sender_key(mut db, chat, address)?
+        if (try record.learn(pb_bytes(skdm.view_of(), 2).view_of())) is .Ok(_) { save_sender_key(mut db, chat, address, record)? }
+    }
+    let inner = unwrap_message(plain)
+    if origin.from_me && pb_find(inner.view_of(), 12) is .Some(protocol) {
+        let to = c.own.bare()
+        if pb_find(protocol.view_of(), 6) is .Some(notice) {
+            let _ = add_job(mut db, "history", "", node.attr("id"), std.enc.base64_str(notice.view_of(), .Standard), node.number("t").to_i64())?
+            replies.push(Node.new("receipt").text("id", node.attr("id")).text("type", "hist_sync").jid("to", to))
+        }
+        if pb_find(protocol.view_of(), 7) is .Some(share) {
+            save_sync_keys(mut db, share.view_of())?
+            let _ = add_job(mut db, "names", "", "", "", now_s())?
+        }
+        if pb_find(protocol.view_of(), 23) is .Some(sync) {
+            for pair in pb_list(pb_bytes(sync.view_of(), 1).view_of(), 1) {
+                let pn = pb_uint(pair.view_of(), 1) ?? 0
+                let lid = pb_uint(pair.view_of(), 2) ?? 0
+                learn_lid(mut db, Jid.new("$pn", USER_SERVER), Jid.new("$lid", LID_SERVER))?
+            }
+        }
+        if node.attr("category") == "peer" {
+            replies.push(Node.new("receipt").text("id", node.attr("id")).text("type", "peer_msg").jid("to", to))
+        }
+    }
+    if origin.chat.server == BROADCAST_SERVER { return }
+    let body = read_body(plain) ?? return
+    let stamp = Stamp {
+        chat: origin.chat.clone()
+        sender: if origin.from_me { c.own.bare() } else { origin.sender.bare() }
+        id: node.attr("id")
+        from_me: origin.from_me
+        at: node.number("t").to_i64()
+    }
+    save_message(mut db, stamp, body, true)?
+}
+
+priv fn Client.open_message(c: Client, mut db: bsqlite.Database, node: Node, mut replies: Vec<Node>) -> Verdict needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error, std.os.Errno } {
+    let (origin, one, other) = c.origin(node)
+    learn_lid(mut db, one, other)?
+    if !origin.from_me { name_contact(mut db, origin.sender, "", node.attr("notify"))? }
+    let address = crypt_address(mut db, origin.sender)?
+    let seen = false
+    let direct = false
+    for enc in node.children() {
+        if enc.tag != "enc" { continue }
+        seen = true
+        let kind = enc.attr("type")
+        if enc.attr("v") != "2" || (kind != "pkmsg" && kind != "msg" && kind != "skmsg") { continue }
+        let data = enc.bytes()
+        let plain = try {
+            if kind == "skmsg" {
+                open_group(mut db, origin.chat.to_text(), address, data.view_of())?
+            } else {
+                direct = true
+                c.open_direct(mut db, address, kind == "pkmsg", data.view_of())?
+            }
+        } catch {
+            SignalError.Duplicate => continue
+            SignalError.NoSenderKey => return .Retry(!direct)
+            SignalError.NoSession | SignalError.BadMessage | SignalError.BadMac | SignalError.BadSignature | SignalError.TooFarAhead | SignalError.UnknownPreKey | SignalError.Untrusted => return .Retry(false)
+            e => fail e
+        }
+        c.absorb(mut db, node, origin, address, plain.view_of(), mut replies)?
+    }
+    if seen { .Good } else { .Nack(488) }
+}
+
+priv fn Client.handle_message(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let from = node.address("from")
+    let known = from.is_group() || from.server == BROADCAST_SERVER || from.server == USER_SERVER || from.server == LID_SERVER || from.server == HOSTED_SERVER || from.server == HOSTED_LID_SERVER
+    if !known || (node.child("unavailable") is .Some(_) && node.child("enc") is .None) {
+        c.acknowledge(node, 0)?
+        return
+    }
+    let replies: Vec<Node> = []
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let verdict = try { c.open_message(mut db, node, mut replies)? } catch {
+        e => {
+            let _ = try db.exec("ROLLBACK")
+            fail e
+        }
+    }
+    let _ = db.exec("COMMIT")?
+    for r in replies { c.link.send(r)? }
+    match verdict {
+        .Good => {
+            let receipt = copy_route(node, Node.new("receipt").text("id", node.attr("id")))
+            let (origin, _, _) = c.origin(node)
+            let kind = if !origin.from_me { "inactive" } else if node.attr("type") == "peer_msg" { "peer_msg" } else { "sender" }
+            c.link.send(receipt.text("type", kind))?
+        }
+        .Nack(code) => c.acknowledge(node, code)?
+        .Retry(with_keys) => {
+            c.ask_again(mut db, node, with_keys)?
+            c.acknowledge(node, 0)?
+        }
+    }
+}
+
+priv fn Client.ask_again(mut c: Client, mut db: bsqlite.Database, node: Node, with_keys: bool) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let id = node.attr("id")
+    let count = (c.retries.get(id) ?? 0) + 1
+    if count == 1 && node.child("enc") is .Some(enc) { count = enc.number("count") + 1 }
+    c.retries.insert(id.clone(), count)
+    if count >= 5 {
+        log("a message could not be decrypted after $count tries")
+        return
+    }
+    let retry = Node.new("retry").text("count", "$count").text("id", id).text("t", node.attr("t")).text("v", "1")
+    let parts: Vec<Node> = [retry, Node.new("registration").with_bytes(be_bytes(c.account.registration, 4))]
+    if count > 1 || with_keys {
+        let made = make_prekeys(mut db, 1)?
+        parts.push(Node.new("keys").with_children([
+            Node.new("type").with_bytes([5u8]),
+            Node.new("identity").with_bytes(c.account.identity.public.to_vec()),
+            key_node("key", made[0].0, made[0].1.public, ""),
+            key_node("skey", SIGNED_PREKEY_ID, c.account.signed.public, c.account.signature.view_of()),
+            Node.new("device-identity").with_bytes(get(mut db, "device_identity")?),
+        ]))
+    }
+    let out = copy_route(node, Node.new("receipt").text("id", id).text("type", "retry"))
+    if node.attr("category") == "peer" { out = out.text("category", "peer") }
+    c.link.send(out.with_children(parts))?
+}
+
+priv fn Client.handle_receipt(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let kind = node.attr("type")
+    let (origin, _, _) = c.origin(node)
+    if kind == "read-self" || (kind == "read" && origin.from_me) {
+        let chat = shown(mut db, origin.chat)?
+        let _ = db.exec_params("UPDATE chats SET unread = 0 WHERE jid = ?1", [bsqlite.OwnedVal.text(chat)])?
+    }
+    if kind == "retry" {
+        let id = (node.child("retry") ?? Node.new("retry")).attr("id")
+        let key = "${origin.sender.to_text()} $id"
+        let count = (c.resends.get(key) ?? 0) + 1
+        c.resends.insert(key, count)
+        if count < 10 {
+            try { c.send_again(mut db, node, origin.chat, origin.sender, origin.from_me)? } catch {
+                LinkError.Refused(why) => log("resend refused: $why")
+                e => fail e
+            }
+        }
+    }
+    c.acknowledge(node, 0)?
+}
+
+priv fn Client.handle_notification(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    c.acknowledge(node, 0)?
+    let from = node.address("from")
+    match node.attr("type") {
+        "encrypt" => {
+            if node.child("count") is .Some(n) { if n.number("value") < 5 { c.upload_prekeys(mut db, 50)? } }
+            if node.child("identity") is .Some(_) { drop_sessions(mut db, from)? }
+        }
+        "server_sync" => {
+            for n in node.children() { if n.attr("name") == "critical_unblock_low" { let _ = add_job(mut db, "names", "", "", "", now_s())? } }
+        }
+        "privacy_token" => {
+            let owner = node.address("sender_lid")
+            if owner.user.is_empty() { owner = from.clone() }
+            for t in (node.child("tokens") ?? Node.new("tokens")).children() {
+                if t.attr("type") == "trusted_contact" { save_token(mut db, owner, t.bytes().view_of(), t.number("t").to_i64())? }
+            }
+        }
+        "w:gp2" => {
+            for change in node.children() {
+                if change.tag == "subject" { name_chat(mut db, from, change.attr("subject"))? }
+                if change.tag == "create" && change.child("group") is .Some(g) { learn_group(mut db, g)? }
+                if change.tag == "remove" {
+                    let args = [bsqlite.OwnedVal.text(from.to_text()), bsqlite.OwnedVal.text(c.lid.signal_address())]
+                    let _ = db.exec_params("DELETE FROM sender_keys WHERE chat = ?1 AND sender = ?2", args)?
+                }
+            }
+        }
+        "passkey_prologue_request" => {
+            put(mut db, "state", "This account needs a passkey to link a device, which this server can't do")?
+        }
+        _ => {}
+    }
+}

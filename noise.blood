@@ -1,0 +1,95 @@
+namespace wamcp
+
+pub const NOISE_PATTERN: str = "Noise_XX_25519_AESGCM_SHA256\0\0\0\0"
+pub const WA_HEADER: [u8; 4] = [87, 65, 6, 3]
+
+@derive(Eq, Show)
+pub enum NoiseError { BadKey, BadTag, BadLength }
+
+pub struct KeyPair {
+    pub secret: [u8; 32]
+    pub public: [u8; 32]
+}
+
+pub fn KeyPair.from_secret(secret: [u8; 32]) -> KeyPair {
+    KeyPair { secret, public: std.crypto.x25519_public(secret) }
+}
+
+pub struct Noise {
+    priv hash: [u8; 32]
+    priv salt: [u8; 32]
+    priv key: [u8; 32]
+    priv counter: u32
+}
+
+pub fn to_key32(data: [u8]) -> [u8; 32] fails { NoiseError } {
+    if data.len() != 32 { fail NoiseError.BadLength }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = data[i] }
+    out
+}
+
+pub fn counter_nonce(count: u32) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[8] = (count >> 24).to_u8()
+    nonce[9] = (count >> 16).to_u8()
+    nonce[10] = (count >> 8).to_u8()
+    nonce[11] = count.to_u8()
+    nonce
+}
+
+pub fn Noise.start(header: [u8]) -> Noise {
+    let seed: [u8; 32] = [0; 32]
+    let pattern = std.bytes.of_str(NOISE_PATTERN)
+    for i in 0..32 { seed[i] = pattern[i] }
+    let n = Noise { hash: seed, salt: seed, key: seed, counter: 0 }
+    n.authenticate(header)
+    n
+}
+
+pub fn Noise.authenticate(mut n: Noise, data: [u8]) {
+    let h = std.crypto.Sha256.new()
+    h.update(n.hash)
+    h.update(data)
+    n.hash = h.finish()
+}
+
+priv fn Noise.next_nonce(mut n: Noise) -> [u8; 12] {
+    let nonce = counter_nonce(n.counter)
+    n.counter += 1
+    nonce
+}
+
+pub fn Noise.encrypt(mut n: Noise, plain: [u8]) -> Vec<u8> fails { NoiseError } {
+    let nonce = n.next_nonce()
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(n.key, nonce, n.hash, plain, mut out)? } catch { _ => fail NoiseError.BadKey }
+    n.authenticate(out.view_of())
+    out.into_vec()
+}
+
+pub fn Noise.decrypt(mut n: Noise, sealed: [u8]) -> Vec<u8> fails { NoiseError } {
+    let nonce = n.next_nonce()
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(n.key, nonce, n.hash, sealed, mut out)? } catch { _ => fail NoiseError.BadTag }
+    n.authenticate(sealed)
+    out.into_vec()
+}
+
+priv fn Noise.derive(n: Noise, ikm: [u8]) -> ([u8; 32], [u8; 32]) fails { NoiseError } {
+    let prk = std.crypto.hkdf_sha256_extract(n.salt, ikm)
+    let okm = try { std.crypto.hkdf_sha256_expand(prk, "", 64)? } catch { _ => fail NoiseError.BadKey }
+    (to_key32(okm.view_of()[0..32])?, to_key32(okm.view_of()[32..64])?)
+}
+
+pub fn Noise.mix_dh(mut n: Noise, secret: [u8; 32], peer: [u8; 32]) fails { NoiseError } {
+    let shared = try { std.crypto.x25519_shared(secret, peer)? } catch { _ => fail NoiseError.BadKey }
+    let (salt, key) = n.derive(shared)?
+    n.salt = salt
+    n.key = key
+    n.counter = 0
+}
+
+pub fn Noise.split(n: Noise) -> ([u8; 32], [u8; 32]) fails { NoiseError } {
+    n.derive("")?
+}

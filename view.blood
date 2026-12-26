@@ -1,0 +1,123 @@
+namespace wamcp
+
+@derive(std.Json)
+pub struct ChatRow {
+    pub chat: str
+    pub name: str
+    pub unread: i64
+    pub last_message_at: str
+}
+
+@derive(std.Json)
+pub struct ReactionRow { pub from: str, pub emoji: str }
+
+@derive(std.Json)
+pub struct MessageRow {
+    pub id: str
+    pub chat: str
+    pub chat_name: str
+    pub from: str
+    pub from_name: str
+    pub from_me: bool
+    pub at: str
+    pub kind: str
+    pub text: str
+    @std.Json(omit_empty: true)
+    pub reply_to: Option<str>
+    pub edited: bool
+    pub reactions: Vec<ReactionRow>
+}
+
+@derive(Eq, Show)
+pub enum Target { Found(str), Unknown, Several(str) }
+
+const CHAT_NAME: str = "COALESCE(NULLIF(c.name, ''), NULLIF(k.name, ''), NULLIF(k.push_name, ''), c.jid)"
+
+pub fn when(at: i64) -> str {
+    if at <= 0 || at > 253_402_300_799 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 })
+}
+
+priv fn v(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn like(s: str) -> str {
+    "%${s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+}
+
+pub fn chat_rows(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ChatRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [v(like(query)), bsqlite.OwnedVal.Int(limit)]
+    let rows = db.query_params("SELECT c.jid, $CHAT_NAME, c.unread, c.last_at FROM chats c LEFT JOIN contacts k ON k.jid = c.jid WHERE $CHAT_NAME LIKE ?1 ESCAPE '\\' OR k.push_name LIKE ?1 ESCAPE '\\' OR c.jid LIKE ?1 ESCAPE '\\' ORDER BY c.last_at DESC LIMIT ?2", args)?
+    let out: Vec<ChatRow> = []
+    for i in 0..rows.len() {
+        out.push(ChatRow {
+            chat: cell_text(rows, i, 0), name: cell_text(rows, i, 1), unread: cell_int(rows, i, 2)
+            last_message_at: when(cell_int(rows, i, 3))
+        })
+    }
+    if query.is_empty() { return out }
+    let left = [v(like(query)), bsqlite.OwnedVal.Int(limit - out.len().to_i64())]
+    let people = db.query_params("SELECT jid, COALESCE(NULLIF(name, ''), push_name) FROM contacts WHERE jid NOT IN (SELECT jid FROM chats) AND (name LIKE ?1 ESCAPE '\\' OR push_name LIKE ?1 ESCAPE '\\' OR jid LIKE ?1 ESCAPE '\\') ORDER BY name = '', name, push_name LIMIT ?2", left)?
+    for i in 0..people.len() { out.push(ChatRow { chat: cell_text(people, i, 0), name: cell_text(people, i, 1), unread: 0, last_message_at: "" }) }
+    out
+}
+
+pub fn name_of(mut db: bsqlite.Database, jid: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [v(jid)]
+    let rows = db.query_params("SELECT COALESCE(NULLIF(name, ''), push_name) FROM contacts WHERE jid = ?1", args)?
+    let known = cell_text(rows, 0, 0)
+    if !known.is_empty() { return known }
+    let chats = db.query_params("SELECT name FROM chats WHERE jid = ?1", args)?
+    let named = cell_text(chats, 0, 0)
+    if named.is_empty() { jid.clone() } else { named }
+}
+
+pub fn message_rows(mut db: bsqlite.Database, chat: str, text: str, before: i64, limit: i64) -> Vec<MessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [v(chat), v(like(text)), bsqlite.OwnedVal.Int(before), bsqlite.OwnedVal.Int(limit)]
+    let rows = db.query_params("SELECT id, chat, sender, from_me, at, kind, text, quoted, edited FROM messages WHERE (?1 = '' OR chat = ?1) AND (?2 = '%%' OR text LIKE ?2 ESCAPE '\\') AND at < ?3 ORDER BY at DESC, rowid DESC LIMIT ?4", args)?
+    let out: Vec<MessageRow> = []
+    for n in 0..rows.len() {
+        let i = rows.len() - 1 - n
+        let id = cell_text(rows, i, 0)
+        let where_at = cell_text(rows, i, 1)
+        let sender = cell_text(rows, i, 2)
+        let from_me = cell_int(rows, i, 3) != 0
+        let quoted = cell_text(rows, i, 7)
+        let key = [v(where_at), v(id)]
+        let found = db.query_params("SELECT sender, emoji FROM reactions WHERE chat = ?1 AND id = ?2", key)?
+        let reactions: Vec<ReactionRow> = []
+        for r in 0..found.len() { reactions.push(ReactionRow { from: name_of(mut db, cell_text(found, r, 0))?, emoji: cell_text(found, r, 1) }) }
+        out.push(MessageRow {
+            chat_name: name_of(mut db, where_at)?
+            from_name: if from_me { "me" } else { name_of(mut db, sender)? }
+            id, chat: where_at, from: sender, from_me, at: when(cell_int(rows, i, 4)), kind: cell_text(rows, i, 5), text: cell_text(rows, i, 6)
+            reply_to: if quoted.is_empty() { .None } else { .Some(quoted) }
+            edited: cell_int(rows, i, 8) != 0, reactions
+        })
+    }
+    out
+}
+
+pub fn find_target(mut db: bsqlite.Database, given: str) -> Target needs { std.sys.Fs } fails { bsqlite.Error } {
+    let text = given.trim()
+    if text.is_empty() { return .Unknown }
+    if text.contains("@") { return .Found(shown(mut db, Jid.parse(text))?) }
+    let digits = ""
+    let number = true
+    for x in std.bytes.of_str(text) {
+        if x >= '0' && x <= '9' { digits.push_byte(x) } else if x != '+' && x != ' ' && x != '-' && x != '(' && x != ')' && x != '.' { number = false }
+    }
+    if number && digits.len() >= 7 {
+        if digits.starts_with("00") { digits = digits[2..digits.len()].clone() }
+        return .Found("$digits@$USER_SERVER")
+    }
+    let args = [v(text)]
+    let rows = db.query_params("SELECT jid FROM contacts WHERE name = ?1 COLLATE NOCASE OR push_name = ?1 COLLATE NOCASE UNION SELECT jid FROM chats WHERE name = ?1 COLLATE NOCASE", args)?
+    if rows.len() == 1 { return .Found(cell_text(rows, 0, 0)) }
+    let options: Vec<str> = []
+    if rows.len() > 1 {
+        for i in 0..rows.len() { options.push("${text}: ${cell_text(rows, i, 0)}") }
+    } else {
+        for c in chat_rows(mut db, text, 10)? { options.push("${c.name}: ${c.chat}") }
+    }
+    if options.is_empty() { .Unknown } else { .Several(std.text.join(options, "\n")) }
+}

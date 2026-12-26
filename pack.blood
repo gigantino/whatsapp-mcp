@@ -1,0 +1,164 @@
+namespace wamcp
+
+@derive(Eq, Show)
+pub enum PackError { Truncated, Version }
+
+priv const PACK_VERSION: u8 = 1
+
+pub struct Packer { bytes: Vec<u8> }
+
+pub fn Packer.new() -> Packer { Packer { bytes: [PACK_VERSION] } }
+
+pub fn Packer.u32(mut p: Packer, v: u32) {
+    p.bytes.push(((v >> 24) & 255).to_u8())
+    p.bytes.push(((v >> 16) & 255).to_u8())
+    p.bytes.push(((v >> 8) & 255).to_u8())
+    p.bytes.push((v & 255).to_u8())
+}
+
+pub fn Packer.raw(mut p: Packer, v: [u8]) {
+    for b in v { p.bytes.push(b) }
+}
+
+pub fn Packer.blob(mut p: Packer, v: [u8]) {
+    p.u32(v.len().to_u32())
+    p.raw(v)
+}
+
+pub struct Unpacker { bytes: Vec<u8>, at: u64 }
+
+pub fn Unpacker.new(data: [u8]) -> Unpacker fails { PackError } {
+    if data.is_empty() || data[0] != PACK_VERSION { fail PackError.Version }
+    Unpacker { bytes: data.to_vec(), at: 1 }
+}
+
+pub fn Unpacker.raw(mut u: Unpacker, n: u64) -> Vec<u8> fails { PackError } {
+    if u.bytes.len() - u.at < n { fail PackError.Truncated }
+    let out = u.bytes[u.at..u.at + n].to_vec()
+    u.at += n
+    out
+}
+
+pub fn Unpacker.u32(mut u: Unpacker) -> u32 fails { PackError } {
+    let b = u.raw(4)?
+    (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+}
+
+pub fn Unpacker.key(mut u: Unpacker) -> [u8; 32] fails { PackError } {
+    let b = u.raw(32)?
+    to_key32(b.view_of()) ?? fail PackError.Truncated
+}
+
+pub fn Unpacker.blob(mut u: Unpacker) -> Vec<u8> fails { PackError } {
+    let n = u.u32()?
+    u.raw(n.to_u64())?
+}
+
+priv fn Packer.chain(mut p: Packer, c: ReceiverChain) {
+    p.raw(c.ratchet)
+    p.raw(c.key)
+    p.u32(c.index)
+    p.u32(c.skipped.len().to_u32())
+    for s in c.skipped {
+        p.u32(s.index)
+        p.raw(s.seed)
+    }
+}
+
+priv fn Unpacker.chain(mut u: Unpacker) -> ReceiverChain fails { PackError } {
+    let ratchet = u.key()?
+    let key = u.key()?
+    let index = u.u32()?
+    let skipped: Vec<SkippedKey> = []
+    for _ in 0..u.u32()? {
+        let at = u.u32()?
+        let seed = u.key()?
+        skipped.push(SkippedKey { index: at, seed })
+    }
+    ReceiverChain { ratchet, key, index, skipped }
+}
+
+pub fn SessionRecord.pack(r: SessionRecord) -> Vec<u8> {
+    let p = Packer.new()
+    p.u32(r.states.len().to_u32())
+    for s in r.states {
+        p.raw(s.local_identity)
+        p.raw(s.remote_identity)
+        p.u32(s.remote_registration)
+        p.raw(s.base)
+        p.raw(s.root)
+        p.raw(s.ratchet.secret)
+        p.raw(s.ratchet.public)
+        p.raw(s.chain)
+        p.u32(s.index)
+        p.u32(s.previous_counter)
+        p.u32(s.receivers.len().to_u32())
+        for c in s.receivers { p.chain(c) }
+        if s.pending is .Some(w) {
+            p.u32(1)
+            p.u32(if w.prekey_id is .Some(_) { 1 } else { 0 })
+            p.u32(w.prekey_id ?? 0)
+            p.u32(w.signed_id)
+            p.raw(w.base)
+        } else {
+            p.u32(0)
+        }
+    }
+    p.bytes
+}
+
+pub fn SessionRecord.unpack(data: [u8]) -> SessionRecord fails { PackError } {
+    let u = Unpacker.new(data)?
+    let states: Vec<Session> = []
+    for _ in 0..u.u32()? {
+        let local_identity = u.key()?
+        let remote_identity = u.key()?
+        let remote_registration = u.u32()?
+        let base = u.key()?
+        let root = u.key()?
+        let secret = u.key()?
+        let public = u.key()?
+        let chain = u.key()?
+        let index = u.u32()?
+        let previous_counter = u.u32()?
+        let receivers: Vec<ReceiverChain> = []
+        for _ in 0..u.u32()? { receivers.push(u.chain()?) }
+        let pending: Option<PendingPreKey> = .None
+        if u.u32()? == 1 {
+            let has = u.u32()?
+            let id = u.u32()?
+            let signed_id = u.u32()?
+            let pending_base = u.key()?
+            pending = .Some(PendingPreKey { prekey_id: if has == 1 { .Some(id) } else { .None }, signed_id, base: pending_base })
+        }
+        states.push(Session {
+            local_identity, remote_identity, remote_registration, base, root
+            ratchet: Pair { secret, public }
+            chain, index, previous_counter, receivers, pending
+        })
+    }
+    SessionRecord { states }
+}
+
+pub fn SenderKeyRecord.pack(r: SenderKeyRecord) -> Vec<u8> {
+    let p = Packer.new()
+    p.u32(r.keys.len().to_u32())
+    for k in r.keys {
+        p.u32(k.id)
+        p.chain(k.chain)
+        p.blob(k.signing_secret.view_of())
+    }
+    p.bytes
+}
+
+pub fn SenderKeyRecord.unpack(data: [u8]) -> SenderKeyRecord fails { PackError } {
+    let u = Unpacker.new(data)?
+    let keys: Vec<SenderKey> = []
+    for _ in 0..u.u32()? {
+        let id = u.u32()?
+        let chain = u.chain()?
+        let signing_secret = u.blob()?
+        keys.push(SenderKey { id, chain, signing_secret })
+    }
+    SenderKeyRecord { keys }
+}
