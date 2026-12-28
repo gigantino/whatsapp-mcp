@@ -90,3 +90,34 @@ test "a chat search also finds people without a chat, once" {
         assert chat_rows(mut db, "", 30)?.len() == 1
     }
 }
+
+test "search ignores accents and keeps to the dates" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let chat = "1@s.whatsapp.net"
+        save_message(mut db, stamp(chat, chat, "A", false, 100), said("Perché no?"), true)?
+        save_message(mut db, stamp(chat, chat, "B", false, 200), said("perche\u{301} sì, l’ho visto"), true)?
+        save_message(mut db, stamp(chat, chat, "C", false, 300), said("100% ok_ok"), true)?
+        assert message_rows(mut db, "", "perche", Span {}, 10)?.len() == 2
+        assert message_rows(mut db, chat, "PERCHÉ", Span { after: 100 }, 10)?[0].id == "B"
+        assert message_rows(mut db, chat, "l'ho", Span { before: 200 }, 10)?.is_empty()
+        assert message_rows(mut db, chat, "0%", Span {}, 10)?.len() == 1
+        assert message_rows(mut db, chat, "", Span {}, 2)?[0].id == "B"
+    }
+}
+
+test "the chat list shows the last message with names in place of numbers" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        name_contact(mut db, Jid.parse("41790000000@s.whatsapp.net"), "Luca", "")?
+        learn_lid(mut db, Jid.parse("41790000000@s.whatsapp.net"), Jid.parse("77000000000@lid"))?
+        save_message(mut db, stamp("5@g.us", "77000000000@lid", "A", false, 100), said("@77000000000 e @99900000000, a@b.ch"), true)?
+        let last = chat_rows(mut db, "", 30)?[0].last_message ?? fail bsqlite.Error.Corrupt
+        assert last.from == "Luca"
+        assert last.text == "@Luca e @99900000000, a@b.ch"
+    }
+}

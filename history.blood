@@ -12,7 +12,16 @@ priv fn history_message(mut db: bsqlite.Database, own: Jid, chat: Jid, info: [u8
     let push_name = pb_text(info, 19)
     if !from_me { name_contact(mut db, sender, "", push_name)? }
     let at = (pb_uint(info, 3) ?? 0).to_i64()
-    save_message(mut db, Stamp { chat: chat.clone(), sender, id, from_me, at }, body, false)?
+    save_message(mut db, Stamp { chat: chat.clone(), sender, id: id.clone(), from_me, at }, body, false)?
+    for r in pb_list(info, 41) {
+        let by = pb_bytes(r.view_of(), 1)
+        let mine = pb_flag(by.view_of(), 2)
+        let who = if mine { own.bare() } else if chat.is_group() { Jid.parse(pb_text(by.view_of(), 4)).bare() } else { chat.bare() }
+        let emoji = pb_text(r.view_of(), 2)
+        if who.user.is_empty() || emoji.is_empty() { continue }
+        let reaction = Body { change: .Reaction(id.clone()), ..plain("reaction", emoji) }
+        save_message(mut db, Stamp { chat: chat.clone(), sender: who, id: "", from_me: mine, at }, reaction, false)?
+    }
 }
 
 priv fn history_chat(mut db: bsqlite.Database, own: Jid, data: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
