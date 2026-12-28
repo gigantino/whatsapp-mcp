@@ -18,6 +18,9 @@ pub struct Client {
     code_until: u64
     heard_at: u64
     ping_at: u64
+    catching_up: bool
+    missed: u64
+    missed_at: u64
 }
 
 priv enum Verdict { Good, Retry(bool), Nack(u32) }
@@ -30,12 +33,12 @@ pub fn Client.start(move link: Link, move account: Account, own: Jid, lid: Jid, 
     let now = std.sys.Clock.now()
     Client {
         link, account, own: own.clone(), lid: lid.clone(), ending: .None, ready: false, queue: [], prefix: prefix.clone(), count: 0
-        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND
+        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND, catching_up: false, missed: 0, missed_at: 0
     }
 }
 
 pub fn Client.close(move c: Client) needs { Online } {
-    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _ } = move c
+    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _, catching_up: _, missed: _, missed_at: _ } = move c
     Link.shut(move link)
 }
 
@@ -92,6 +95,7 @@ pub fn Client.step(mut c: Client, mut db: bsqlite.Database, patience: u64) needs
 priv fn Client.tick(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error } {
     let now = std.sys.Clock.now()
     if c.code_until > 0 && now > c.code_until { c.show_code(mut db, 20)? }
+    if c.catching_up && c.missed > 0 && now > c.missed_at + SECOND / 10 { c.ask_for_missed()? }
     if now > c.ping_at {
         c.ping_at = now + 25 * SECOND
         let id = c.next_id()
@@ -114,11 +118,16 @@ priv fn Client.show_code(mut c: Client, mut db: bsqlite.Database, seconds: u64) 
 }
 
 priv fn Client.handle(mut c: Client, mut db: bsqlite.Database, node: Node) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    if !node.attr("offline").is_empty() {
+        c.missed += 1
+        c.missed_at = std.sys.Clock.now()
+    }
     match node.tag {
         "iq" => c.handle_iq(mut db, node)?
         "success" => c.handle_success(mut db, node)?
         "failure" => {
             let reason = node.attr("reason")
+            log("WhatsApp refused the login: reason $reason, code ${node.attr("code")}, expire ${node.attr("expire")}")
             c.ending = .Some(match reason {
                 "401" | "403" | "406" => .LoggedOut("WhatsApp ended this login (code $reason)")
                 "402" => .Halted("WhatsApp put a temporary limit on this account")
@@ -130,6 +139,8 @@ priv fn Client.handle(mut c: Client, mut db: bsqlite.Database, node: Node) needs
         "stream:error" => {
             let conflict = node.child("conflict") ?? Node.new("none")
             let kind = conflict.attr("type")
+            let parts = ["${n.tag} ${n.attr("class")} ${n.attr("type")} ${n.attr("id")}" for n in node.children()]
+            log("WhatsApp ended the stream: code ${node.attr("code")} ${std.text.join(parts, " ")} $kind")
             c.ending = .Some(if node.attr("code") == "401" && kind == "device_removed" {
                 .LoggedOut("This device was removed from the phone's linked devices")
             } else if kind == "replaced" {
@@ -138,11 +149,36 @@ priv fn Client.handle(mut c: Client, mut db: bsqlite.Database, node: Node) needs
                 .Again
             })
         }
-        "message" => c.handle_message(mut db, node)?
+        "message" | "status" | "appdata" => c.handle_message(mut db, node)?
         "receipt" => c.handle_receipt(mut db, node)?
         "notification" => c.handle_notification(mut db, node)?
         "call" => c.acknowledge(node, 0)?
-        _ => {}
+        "ib" => c.handle_news(node)?
+        "ack" | "presence" | "chatstate" => {}
+        _ => log("WhatsApp sent something unknown: ${node.tag}")
+    }
+}
+
+priv fn Client.ask_for_missed(mut c: Client) needs { Online } fails { LinkError } {
+    c.missed = 0
+    c.link.send(Node.new("ib").with_children([Node.new("offline_batch").text("count", "100")]))?
+}
+
+priv fn Client.handle_news(mut c: Client, node: Node) needs { Online } fails { LinkError } {
+    for n in node.children() {
+        match n.tag {
+            "offline_preview" => {
+                c.catching_up = true
+                c.ask_for_missed()?
+            }
+            "offline" => c.catching_up = false
+            "dirty" => {
+                let id = c.next_id()
+                let clean = Node.new("clean").text("type", n.attr("type")).text("timestamp", n.attr("timestamp"))
+                c.link.send(Node.new("iq").text("id", id).text("xmlns", "urn:xmpp:whatsapp:dirty").text("type", "set").jid("to", Jid.server_only()).with_children([clean]))?
+            }
+            _ => {}
+        }
     }
 }
 
@@ -259,6 +295,11 @@ priv fn copy_route(node: Node, move out: Node) -> Node {
     r
 }
 
+priv fn receipt_for(node: Node) -> Node {
+    let receipt = Node.new("receipt").text("id", node.attr("id"))
+    if node.tag == "status" { receipt.text("class", "status") } else { receipt }
+}
+
 priv fn Client.acknowledge(mut c: Client, node: Node, problem: u32) needs { Online } fails { LinkError } {
     let out = copy_route(node, Node.new("ack").text("class", node.tag).text("id", node.attr("id")))
     if node.tag != "message" && !node.attr("type").is_empty() { out = out.text("type", node.attr("type")) }
@@ -372,6 +413,7 @@ priv fn Client.open_message(c: Client, mut db: bsqlite.Database, node: Node, mut
     learn_lid(mut db, one, other)?
     if !origin.from_me { name_contact(mut db, origin.sender, "", node.attr("notify"))? }
     let address = crypt_address(mut db, origin.sender)?
+    if (node.child("meta") ?? Node.new("meta")).attr("session_scope") == "status" { address = "status $address" }
     let seen = false
     let direct = false
     for enc in node.children() {
@@ -417,7 +459,7 @@ priv fn Client.handle_message(mut c: Client, mut db: bsqlite.Database, node: Nod
     for r in replies { c.link.send(r)? }
     match verdict {
         .Good => {
-            let receipt = copy_route(node, Node.new("receipt").text("id", node.attr("id")))
+            let receipt = copy_route(node, receipt_for(node))
             let (origin, _, _) = c.origin(node)
             let kind = if !origin.from_me { "inactive" } else if node.attr("type") == "peer_msg" { "peer_msg" } else { "sender" }
             c.link.send(receipt.text("type", kind))?
@@ -451,7 +493,7 @@ priv fn Client.ask_again(mut c: Client, mut db: bsqlite.Database, node: Node, wi
             Node.new("device-identity").with_bytes(get(mut db, "device_identity")?),
         ]))
     }
-    let out = copy_route(node, Node.new("receipt").text("id", id).text("type", "retry"))
+    let out = copy_route(node, receipt_for(node).text("type", "retry"))
     if node.attr("category") == "peer" { out = out.text("category", "peer") }
     c.link.send(out.with_children(parts))?
 }
