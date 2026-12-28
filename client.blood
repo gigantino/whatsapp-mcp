@@ -20,6 +20,7 @@ pub struct Client {
     ping_at: u64
     pub media_servers: Option<Node>
     pub media_until: u64
+    pub pace: Pace
     catching_up: bool
     missed: u64
     missed_at: u64
@@ -35,12 +36,12 @@ pub fn Client.start(move link: Link, move account: Account, own: Jid, lid: Jid, 
     let now = std.sys.Clock.now()
     Client {
         link, account, own: own.clone(), lid: lid.clone(), ending: .None, ready: false, queue: [], prefix: prefix.clone(), count: 0
-        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND, media_servers: .None, media_until: 0, catching_up: false, missed: 0, missed_at: 0
+        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND, media_servers: .None, media_until: 0, pace: Pace {}, catching_up: false, missed: 0, missed_at: 0
     }
 }
 
 pub fn Client.close(move c: Client) needs { Online } {
-    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _, media_servers: _, media_until: _, catching_up: _, missed: _, missed_at: _ } = move c
+    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _, media_servers: _, media_until: _, pace: _, catching_up: _, missed: _, missed_at: _ } = move c
     Link.shut(move link)
 }
 
@@ -94,14 +95,18 @@ pub fn Client.step(mut c: Client, mut db: bsqlite.Database, patience: u64) needs
     c.tick(mut db)?
 }
 
-priv fn Client.tick(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error } {
+priv fn Client.tick(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
     let now = std.sys.Clock.now()
     if c.code_until > 0 && now > c.code_until { c.show_code(mut db, 20)? }
     if c.catching_up && c.missed > 0 && now > c.missed_at + SECOND / 10 { c.ask_for_missed()? }
     if now > c.ping_at {
-        c.ping_at = now + 25 * SECOND
+        c.ping_at = now + between(20_000, 30_000)? * 1_000_000
         let id = c.next_id()
         c.link.send(Node.new("iq").text("id", id).text("xmlns", "w:p").text("type", "get").jid("to", Jid.server_only()))?
+    }
+    if c.pace.online_until > 0 && now > c.pace.online_until {
+        c.pace.online_until = 0
+        c.show_presence(mut db, "unavailable")?
     }
     if now > c.heard_at + 90 * SECOND { fail .Silent }
 }
@@ -130,6 +135,8 @@ priv fn Client.handle(mut c: Client, mut db: bsqlite.Database, node: Node) needs
         "failure" => {
             let reason = node.attr("reason")
             log("WhatsApp refused the login: reason $reason, code ${node.attr("code")}, expire ${node.attr("expire")}")
+            if reason == "402" { put_moment(mut db, "ban_until", now_s() + node.number("expire").to_i64())? }
+            if reason == "405" { put_moment(mut db, "revision_at", 0)? }
             c.ending = .Some(match reason {
                 "401" | "403" | "406" => .LoggedOut("WhatsApp ended this login (code $reason)")
                 "402" => .Halted("WhatsApp put a temporary limit on this account")
@@ -234,9 +241,12 @@ priv fn Client.handle_success(mut c: Client, mut db: bsqlite.Database, node: Nod
     if left < 5 { c.upload_prekeys(mut db, if left == 0 { 812 } else { 50 })? }
     let _ = c.ask("passive", "set", Jid.server_only(), [Node.new("active")])?
     put(mut db, "state", "linked")?
-    let _ = add_job(mut db, "names", "", "", "", now_s())?
+    c.show_presence(mut db, "unavailable")?
     c.ready = true
     log("connected")
+    if now_s() < moment(mut db, "refreshed_at")? + 86_400 { return }
+    let _ = add_job(mut db, "names", "", "", "", now_s())?
+    put_moment(mut db, "refreshed_at", now_s())?
     try { c.refresh_groups(mut db)? } catch {
         LinkError.Refused(why) => log("group list refused: $why")
         e => fail e
@@ -263,8 +273,10 @@ priv fn Client.upload_prekeys(mut c: Client, mut db: bsqlite.Database, count: u3
     mark_uploaded(mut db)?
 }
 
-priv fn learn_group(mut db: bsqlite.Database, g: Node) needs { std.sys.Fs } fails { bsqlite.Error } {
-    name_chat(mut db, Jid.new(g.attr("id"), GROUP_SERVER), g.attr("subject"))?
+priv fn learn_group(mut db: bsqlite.Database, g: Node) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let group = Jid.new(g.attr("id"), GROUP_SERVER)
+    name_chat(mut db, group, g.attr("subject"))?
+    set_timer(mut db, group, (g.child("ephemeral") ?? Node.new("ephemeral")).number("expiration").to_i64(), now_s())?
     for p in g.children() {
         if p.tag != "participant" { continue }
         let who = p.address("jid")
@@ -283,10 +295,14 @@ priv fn Client.refresh_groups(mut c: Client, mut db: bsqlite.Database) needs { O
 }
 
 pub fn Client.group_info(mut c: Client, mut db: bsqlite.Database, group: Jid) -> Node needs { Online } fails { LinkError, bsqlite.Error } {
+    let now = std.sys.Clock.now()
+    if now < c.pace.group_until && c.pace.group is .Some(known) && known.attr("id") == group.user { return known.clone() }
     let reply = c.ask("w:g2", "get", group, [Node.new("query").text("request", "interactive")])?
     let info = reply.child("group") ?? fail LinkError.Refused("no group details")
     learn_group(mut db, info)?
-    info
+    c.pace.group = .Some(info.clone())
+    c.pace.group_until = now + 60 * SECOND
+    info.clone()
 }
 
 priv fn copy_route(node: Node, move out: Node) -> Node {
@@ -399,6 +415,7 @@ priv fn Client.absorb(c: Client, mut db: bsqlite.Database, node: Node, origin: O
         }
     }
     if origin.chat.server == BROADCAST_SERVER { return }
+    if timer_in(plain) is .Some(timer) { set_timer(mut db, origin.chat, timer.seconds, if timer.set_at > 0 { timer.set_at } else { node.number("t").to_i64() })? }
     let body = read_body(plain) ?? return
     let stamp = Stamp {
         chat: origin.chat.clone()
@@ -463,8 +480,8 @@ priv fn Client.handle_message(mut c: Client, mut db: bsqlite.Database, node: Nod
         .Good => {
             let receipt = copy_route(node, receipt_for(node))
             let (origin, _, _) = c.origin(node)
-            let kind = if !origin.from_me { "inactive" } else if node.attr("type") == "peer_msg" { "peer_msg" } else { "sender" }
-            c.link.send(receipt.text("type", kind))?
+            let kind = if !origin.from_me { if c.pace.online_until > 0 { "" } else { "inactive" } } else if node.attr("type") == "peer_msg" { "peer_msg" } else { "sender" }
+            c.link.send(if kind.is_empty() { receipt } else { receipt.text("type", kind) })?
         }
         .Nack(code) => c.acknowledge(node, code)?
         .Retry(with_keys) => {
@@ -531,7 +548,7 @@ priv fn Client.handle_notification(mut c: Client, mut db: bsqlite.Database, node
             if node.child("identity") is .Some(_) { drop_sessions(mut db, from)? }
         }
         "server_sync" => {
-            for n in node.children() { if n.attr("name") == "critical_unblock_low" { let _ = add_job(mut db, "names", "", "", "", now_s())? } }
+            let _ = add_job(mut db, "names", "", "", "", now_s())?
         }
         "privacy_token" => {
             let owner = node.address("sender_lid")
@@ -540,9 +557,14 @@ priv fn Client.handle_notification(mut c: Client, mut db: bsqlite.Database, node
                 if t.attr("type") == "trusted_contact" { save_token(mut db, owner, t.bytes().view_of(), t.number("t").to_i64())? }
             }
         }
+        "account_sync" => c.pace.hides_reading = .None
+        "mex" => { for n in node.children() { if n.tag == "update" { learn_lock(mut db, n.bytes().view_of(), now_s())? } } }
         "w:gp2" => {
+            c.pace.group = .None
             for change in node.children() {
                 if change.tag == "subject" { name_chat(mut db, from, change.attr("subject"))? }
+                if change.tag == "ephemeral" { set_timer(mut db, from, change.number("expiration").to_i64(), now_s())? }
+                if change.tag == "not_ephemeral" { set_timer(mut db, from, 0, now_s())? }
                 if change.tag == "create" && change.child("group") is .Some(g) { learn_group(mut db, g)? }
                 if change.tag == "remove" {
                     let args = [bsqlite.OwnedVal.text(from.to_text()), bsqlite.OwnedVal.text(c.lid.signal_address())]

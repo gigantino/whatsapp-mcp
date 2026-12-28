@@ -4,7 +4,9 @@ priv fn stamp(chat: str, sender: str, id: str, from_me: bool, at: i64) -> Stamp 
     Stamp { chat: Jid.parse(chat), sender: Jid.parse(sender), id: id.clone(), from_me, at }
 }
 
-priv fn said(text: str) -> Body { read_body(text_message(text, "", "", "").view_of()) ?? Body { kind: "", text: "", quoted: "", change: .New, media: .None } }
+priv fn said_raw(text: str) -> Vec<u8> { text_message(text, .None, Timer {}) }
+
+priv fn said(text: str) -> Body { read_body(said_raw(text).view_of()) ?? Body { kind: "", text: "", quoted: "", change: .New, media: .None } }
 
 test "an account is created once and survives reloading" {
     provide { std.sys.Host } {
@@ -172,4 +174,75 @@ test "the chat list shows the last message with names in place of numbers" {
         assert last.from == "Luca"
         assert last.text == "@Luca e @99900000000, a@b.ch"
     }
+}
+
+test "messages to a chat with disappearing messages carry its timer" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let chat = Jid.parse("1@s.whatsapp.net")
+        set_timer(mut db, chat, 604_800, 50)?
+        set_timer(mut db, chat, 0, 40)?
+        let sent = text_message("ciao", .None, timer_for(mut db, "1@s.whatsapp.net")?)
+        let carried = timer_in(sent.view_of()) ?? fail bsqlite.Error.Corrupt
+        assert carried.seconds == 604_800 && carried.set_at == 50
+        assert timer_in(said_raw("ciao").view_of()) is .None
+    }
+}
+
+test "sending stops before it looks like spam" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let now: i64 = 1_000_000
+        for i in 0..5 {
+            let chat = "10$i@s.whatsapp.net"
+            assert refusal(mut db, chat, "a message long enough to compare", now)? is .None
+            let seq = add_job(mut db, "send", chat, "", "a message long enough to compare", now)?
+            finish_job(mut db, seq, "done", "M$i")?
+            save_message(mut db, stamp(chat, "9@s.whatsapp.net", "M$i", true, now), said("a message long enough to compare"), true)?
+        }
+        let known = "200@s.whatsapp.net"
+        assert refusal(mut db, "300@s.whatsapp.net", "ciao", now)? is .Some(_)
+        save_message(mut db, stamp(known, known, "K", false, now), said("ciao"), true)?
+        assert refusal(mut db, known, "ciao", now)? is .None
+        assert refusal(mut db, known, "a message long enough to compare", now)? is .Some(_)
+        for _ in 0..25 { let _ = add_job(mut db, "send", known, "", "x", now)? }
+        assert refusal(mut db, known, "ciao", now)? is .Some(_)
+        assert refusal(mut db, known, "ciao", now + 3_601)? is .None
+    }
+}
+
+test "a lock on new chats still allows chats that have a token" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let now: i64 = 100_000_000
+        learn_lock(mut db, r#"{"data":{"xwa2_notify_account_reachout_timelock":{"is_active":true,"time_enforcement_ends":"100000600"}}}"#, now)?
+        learn_lid(mut db, Jid.parse("2@s.whatsapp.net"), Jid.parse("22@lid"))?
+        save_token(mut db, Jid.parse("22@lid"), "token", now)?
+        assert refusal(mut db, "1@s.whatsapp.net", "ciao", now)? is .Some(_)
+        assert refusal(mut db, "2@s.whatsapp.net", "ciao", now)? is .None
+        assert refusal(mut db, "1@s.whatsapp.net", "ciao", now + 601)? is .None
+    }
+}
+
+test "the message report token matches the one WhatsApp's clients make" {
+    let secret = [7u8; 32]
+    let from = Jid.parse("555:4@lid")
+    let to = Jid.parse("777@lid")
+    let plain_text = with_secret(text_message("ciao è", .None, Timer {}).view_of(), secret)
+    let timed = with_secret(text_message("ciao è", .None, Timer { seconds: 86_400 }).view_of(), secret)
+    let one = report_token(plain_text.view_of(), "3EB0AA", from, to) ?? Node.new("")
+    let two = report_token(timed.view_of(), "3EB0AA", from, to) ?? Node.new("")
+    assert std.enc.hex_str(one.child_bytes("reporting_token").view_of()) == "3e05fe5806529de06142f104196af45f"
+    assert std.enc.hex_str(two.child_bytes("reporting_token").view_of()) == "0ddf7d8712cf6e41d58184b49f3ab603"
+}
+
+test "the web version is read from the page" {
+    assert (read_revision(r#"{\"server_revision\":1,\"client_revision\":1060900549,\"x\":2}"#) ?? 0) == 1_060_900_549
+    assert read_revision("nothing here") is .None
 }

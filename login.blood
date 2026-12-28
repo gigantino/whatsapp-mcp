@@ -41,9 +41,11 @@ priv fn device_props() -> Vec<u8> {
     w.finish()
 }
 
-priv fn base_payload() -> proto.Writer {
+priv fn base_payload(revision: u64) -> proto.Writer {
     let version = proto.Writer.new()
-    for i in 0..3 { version.present_uint64(proto.FieldNumber((i + 1).to_u32()), WEB_VERSION[i]) }
+    version.present_uint64(1, WEB_VERSION[0])
+    version.present_uint64(2, WEB_VERSION[1])
+    version.present_uint64(3, revision)
     let agent = proto.Writer.new()
     agent.uint64(1, 14)
     agent.message(2, version.view_of())
@@ -66,8 +68,8 @@ priv fn base_payload() -> proto.Writer {
     w
 }
 
-pub fn registration_payload(a: Account) -> Vec<u8> {
-    let version = "${WEB_VERSION[0]}.${WEB_VERSION[1]}.${WEB_VERSION[2]}"
+pub fn registration_payload(a: Account, revision: u64) -> Vec<u8> {
+    let version = "${WEB_VERSION[0]}.${WEB_VERSION[1]}.$revision"
     let pairing = proto.Writer.new()
     pairing.bytes(1, be_bytes(a.registration, 4).view_of())
     pairing.bytes(2, [5u8])
@@ -77,15 +79,15 @@ pub fn registration_payload(a: Account) -> Vec<u8> {
     pairing.bytes(6, a.signature.view_of())
     pairing.bytes(7, std.crypto.md5(std.bytes.of_str(version)))
     pairing.bytes(8, device_props().view_of())
-    let w = base_payload()
+    let w = base_payload(revision)
     w.present_bool(3, false)
     w.message(19, pairing.view_of())
     w.present_bool(33, false)
     w.finish()
 }
 
-pub fn login_payload(own: Jid) -> Vec<u8> {
-    let w = base_payload()
+pub fn login_payload(own: Jid, revision: u64) -> Vec<u8> {
+    let w = base_payload(revision)
     w.uint64(1, std.num.parse_u64(own.user) ?? 0)
     w.bool(3, true)
     w.present_uint64(18, own.device.to_u64())

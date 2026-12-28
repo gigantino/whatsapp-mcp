@@ -78,20 +78,26 @@ priv fn Client.perform(mut c: Client, mut db: bsqlite.Database, job: Job) -> str
     if job.kind == "names" { return c.sync_names(mut db)? }
     let to = c.resolve(mut db, job.chat)?
     let chat = shown(mut db, to)?
-    if job.arg.is_empty() { return c.deliver(mut db, to, "text", text_message(job.text, "", "", "").view_of())? }
-    let found = known_message(mut db, chat, job.arg)? ?? fail LinkError.Refused("the message to answer isn't in this chat")
-    let sender = (lid_of(mut db, found.sender)? ?? found.sender.clone()).bare().to_text()
-    let text = match found.kind {
-        "voice" | "audio" => "Voice message"
-        "image" => if found.text.is_empty() { "Photo" } else { found.text.clone() }
-        _ => found.text.clone()
+    let quote: Option<Quote> = .None
+    if !job.arg.is_empty() {
+        let found = known_message(mut db, chat, job.arg)? ?? fail LinkError.Refused("the message to answer isn't in this chat")
+        let sender = (lid_of(mut db, found.sender)? ?? found.sender.clone()).bare().to_text()
+        let text = match found.kind {
+            "voice" | "audio" => "Voice message"
+            "image" => if found.text.is_empty() { "Photo" } else { found.text.clone() }
+            _ => found.text.clone()
+        }
+        quote = .Some(Quote { id: job.arg.clone(), sender, text })
     }
-    c.deliver(mut db, to, "text", text_message(job.text, job.arg, sender, text).view_of())?
+    c.write_like_a_person(mut db, to, chat, job.text)?
+    let message = with_secret(text_message(job.text, quote, timer_for(mut db, chat)?).view_of(), std.sys.Random.bytes(32)?.view_of())
+    c.deliver(mut db, to, "text", message.view_of())?
 }
 
 priv fn Client.fetch_media(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
-    if !wants_media(mut db)? { return }
+    if std.sys.Clock.now() < c.pace.media_at || !wants_media(mut db)? { return }
     let m = next_media(mut db, false, now_s())? ?? return
+    c.pace.media_at = std.sys.Clock.now() + between(2_000, 5_000)? * 1_000_000
     try {
         let data = c.download(m.source)?
         keep_media(mut db, m, data.view_of())?
@@ -139,7 +145,8 @@ priv fn run_link(mut db: bsqlite.Database, endpoint: Endpoint, own: Jid) -> Endi
     let account = load_account(mut db)?
     let lid = Jid.parse(get_text(mut db, "lid")?)
     let r = std.sys.Random.bytes(2)?
-    let payload = if own.user.is_empty() { registration_payload(account) } else { login_payload(own) }
+    let revision = web_revision(mut db)?
+    let payload = if own.user.is_empty() { registration_payload(account, revision) } else { login_payload(own, revision) }
     let link = Link.open(endpoint, account.noise, payload.view_of())?
     let c = Client.start(move link, account, own, lid, "${r[0]}.${r[1]}-")
     defer Client.close(move c)
@@ -176,6 +183,14 @@ pub fn run_engine(mut db: bsqlite.Database, endpoint: Endpoint, rounds: Option<u
                 continue
             }
         }
+        let ban = moment(mut db, "ban_until")?
+        if now_s() < ban {
+            let why = "WhatsApp put a temporary limit on this account until ${when(ban)}"
+            put(mut db, "state", std.bytes.of_str(why))?
+            expire_jobs(mut db, why)?
+            rest(30)
+            continue
+        }
         let started = std.sys.Clock.now()
         let ending: Ending = try { run_link(mut db, endpoint, own)? } catch {
             LinkError.Untrusted => .Halted("the server's certificate is not WhatsApp's")
@@ -204,7 +219,7 @@ pub fn run_engine(mut db: bsqlite.Database, endpoint: Endpoint, rounds: Option<u
                 if !own.user.is_empty() { put(mut db, "state", "reconnecting")? }
                 expire_jobs(mut db, "WhatsApp is reconnecting, nothing was sent")?
                 if std.sys.Clock.now() > started + 60 * SECOND { wait = 1 }
-                rest(wait)
+                std.sys.Clock.sleep(std.time.millis((wait * 1_000 + between(0, 1_500)?).to_i64()))
                 if wait < 60 { wait *= 2 }
             }
         }

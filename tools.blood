@@ -39,7 +39,7 @@ pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("list_chats", "Lists chats, newest first, with unread counts and the last message. With a query, finds people and groups by name or number.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Part of a name or number\"},$limit}}", true)?,
         tool("read_messages", "Reads the latest messages of one chat, or of every chat when none is given, oldest first. Voice notes show their length, then what was said. Photos have a short description written by a computer, which can be wrong.", "{\"type\":\"object\",\"properties\":{$chat,$limit,$dates}}", true)?,
         tool("search_messages", "Finds messages, voice notes and photos that contain some text, in one chat or in all of them. Accents and capital letters don't matter.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},$chat,$limit,$dates},\"required\":[\"text\"]}", true)?,
-        tool("send_message", "Sends a text message, optionally as a reply.", "{\"type\":\"object\",\"properties\":{$chat,\"text\":{\"type\":\"string\"},\"reply_to\":{\"type\":\"string\",\"description\":\"The id of the message to answer\"}},\"required\":[\"chat\",\"text\"]}", false)?,
+        tool("send_message", "Sends a text message, optionally as a reply. It types for a few seconds first and marks the chat as read. There are limits on how much can be sent, so the account isn't banned.", "{\"type\":\"object\",\"properties\":{$chat,\"text\":{\"type\":\"string\"},\"reply_to\":{\"type\":\"string\",\"description\":\"The id of the message to answer\"}},\"required\":[\"chat\",\"text\"]}", false)?,
     ])?
 }
 
@@ -87,8 +87,9 @@ priv fn send(mut db: bsqlite.Database, a: SendArgs) -> mcp.Tool.Result needs { s
     if a.text.trim().is_empty() { return mcp.Tool.Result.error("The message is empty") }
     if a.text.len() > 65_536 { return mcp.Tool.Result.error("The message is too long for WhatsApp") }
     let chat = match chosen(mut db, a.chat)? { .Ok(jid) => jid.clone(), .Err(e) => return e.clone() }
+    if refusal(mut db, chat, a.text, now_s())? is .Some(why) { return mcp.Tool.Result.error(why) }
     let seq = add_job(mut db, "send", chat, a.reply_to, a.text, now_s())?
-    let (state, result) = wait_for(mut db, seq, 30)?
+    let (state, result) = wait_for(mut db, seq, 45)?
     if state == "failed" { return mcp.Tool.Result.error(result) }
     shown_json(Sent { name: name_of(mut db, chat)?, chat, message_id: result })?
 }

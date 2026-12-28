@@ -44,6 +44,7 @@ priv fn history_chat(mut db: bsqlite.Database, own: Jid, data: [u8]) needs { std
     ]
     let _ = db.exec_params("INSERT INTO chats (jid, name, unread, last_at, archived) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (jid) DO UPDATE SET name = CASE WHEN ?2 = '' THEN name ELSE ?2 END, last_at = MAX(last_at, ?4), archived = ?5", args)?
     if !chat.is_group() { name_contact(mut db, chat, name, "")? }
+    set_timer(mut db, chat, (pb_uint(data, 9) ?? 0).to_i64(), (pb_uint(data, 10) ?? 0).to_i64())?
     let token = pb_bytes(data, 21)
     if !token.is_empty() { save_token(mut db, chat, token.view_of(), (pb_uint(data, 22) ?? 0).to_i64())? }
     for m in pb_list(data, 2) { history_message(mut db, own, chat, pb_bytes(m.view_of(), 1).view_of())? }

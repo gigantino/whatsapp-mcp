@@ -8,7 +8,7 @@ priv const TABLES: [str; 16] = [
     "CREATE TABLE IF NOT EXISTS lids (lid TEXT PRIMARY KEY, pn TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS lids_pn ON lids (pn)",
     "CREATE TABLE IF NOT EXISTS tokens (user TEXT PRIMARY KEY, token BLOB NOT NULL, at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, timer INTEGER NOT NULL DEFAULT 0, timer_at INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS contacts (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', push_name TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS messages (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, from_me INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, quoted TEXT NOT NULL, photo TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, id))",
     "CREATE INDEX IF NOT EXISTS messages_chat_at ON messages (chat, at)",
@@ -283,6 +283,16 @@ pub struct Stamp {
 pub fn touch_chat(mut db: bsqlite.Database, chat: str, at: i64, unread: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let args = [t(chat), bsqlite.OwnedVal.Int(at), bsqlite.OwnedVal.Int(unread)]
     let _ = db.exec_params("INSERT INTO chats (jid, last_at, unread) VALUES (?1, ?2, ?3) ON CONFLICT (jid) DO UPDATE SET last_at = MAX(last_at, ?2), unread = CASE WHEN ?3 = 0 THEN 0 ELSE unread + ?3 END", args)?
+}
+
+pub fn set_timer(mut db: bsqlite.Database, chat: Jid, seconds: i64, at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [t(shown(mut db, chat)?), bsqlite.OwnedVal.Int(seconds), bsqlite.OwnedVal.Int(at)]
+    let _ = db.exec_params("INSERT INTO chats (jid, timer, timer_at) VALUES (?1, ?2, ?3) ON CONFLICT (jid) DO UPDATE SET timer = ?2, timer_at = ?3 WHERE ?3 >= timer_at", args)?
+}
+
+pub fn timer_for(mut db: bsqlite.Database, chat: str) -> Timer needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT timer, timer_at FROM chats WHERE jid = ?1", [t(chat)])?
+    Timer { seconds: cell_int(rows, 0, 0), set_at: cell_int(rows, 0, 1) }
 }
 
 pub fn save_message(mut db: bsqlite.Database, stamp: Stamp, body: Body, live: bool) needs { std.sys.Fs } fails { bsqlite.Error } {

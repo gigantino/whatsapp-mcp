@@ -15,6 +15,9 @@ pub struct Body {
     pub media: Option<Remote>
 }
 
+@derive(Copy)
+pub struct Timer { pub seconds: i64 = 0, pub set_at: i64 = 0 }
+
 priv const LONGEST_AUDIO: u64 = 1800
 priv const LARGEST_IMAGE: u64 = 5_242_880
 
@@ -121,23 +124,74 @@ pub fn read_body(data: [u8]) -> Option<Body> {
     .None
 }
 
-pub fn text_message(text: str, quoted: str, quoted_sender: str, quoted_text: str) -> Vec<u8> {
+pub fn timer_in(data: [u8]) -> Option<Timer> {
+    let inner = unwrap_message(data)
+    let m = inner.view_of()
+    if pb_find(m, 12) is .Some(x) {
+        if (pb_uint(x.view_of(), 2) ?? 0) != 3 { return .None }
+        return .Some(Timer { seconds: (pb_uint(x.view_of(), 4) ?? 0).to_i64() })
+    }
+    for field in [6u64, 3u64, 9u64, 66u64, 8u64, 7u64, 26u64] {
+        if pb_find(m, field) is .Some(x) {
+            let ctx = pb_bytes(x.view_of(), 17)
+            let seconds = pb_uint(ctx.view_of(), 25) ?? return .None
+            return if seconds == 0 { .None } else { .Some(Timer { seconds: seconds.to_i64(), set_at: (pb_uint(ctx.view_of(), 26) ?? 0).to_i64() }) }
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct Quote { pub id: str, pub sender: str, pub text: str }
+
+pub fn text_message(text: str, quote: Option<Quote>, timer: Timer) -> Vec<u8> {
     let w = proto.Writer.new()
-    if quoted.is_empty() {
+    if quote is .None && timer.seconds == 0 {
         w.present_string(1, text)
         return w.view_of().to_vec()
     }
-    let original = proto.Writer.new()
-    original.present_string(1, quoted_text)
     let ctx = proto.Writer.new()
-    ctx.string(1, quoted)
-    ctx.string(2, quoted_sender)
-    ctx.message(3, original.view_of())
+    if quote is .Some(q) {
+        let original = proto.Writer.new()
+        original.present_string(1, q.text)
+        ctx.string(1, q.id)
+        ctx.string(2, q.sender)
+        ctx.message(3, original.view_of())
+    }
+    if timer.seconds > 0 {
+        ctx.uint64(25, timer.seconds.to_u64())
+        if timer.set_at > 0 { ctx.uint64(26, timer.set_at.to_u64()) }
+    }
     let x = proto.Writer.new()
     x.present_string(1, text)
     x.message(17, ctx.view_of())
     w.message(6, x.view_of())
     w.view_of().to_vec()
+}
+
+pub fn with_secret(message: [u8], secret: [u8]) -> Vec<u8> {
+    let info = proto.Writer.new()
+    info.bytes(3, secret)
+    let w = proto.Writer.new()
+    w.message(35, info.view_of())
+    joined([message, w.view_of()])
+}
+
+pub fn report_token(message: [u8], id: str, sender: Jid, chat: Jid) -> Option<Node> {
+    let secret = pb_bytes(pb_bytes(message, 35).view_of(), 3)
+    if secret.is_empty() || sender.user == chat.user { return .None }
+    let covered = proto.Writer.new()
+    if pb_find(message, 1) is .Some(text) { covered.bytes(1, text.view_of()) }
+    if pb_find(message, 6) is .Some(x) {
+        let text = proto.Writer.new()
+        text.bytes(1, pb_bytes(x.view_of(), 1).view_of())
+        covered.message(6, text.view_of())
+    }
+    let prk = std.crypto.hkdf_sha256_extract([0u8; 32], secret.view_of())
+    let label = "$id${sender.bare().to_text()}${chat.bare().to_text()}Report Token"
+    let key = std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(label), 32) ?? return .None
+    let token = std.crypto.hmac_sha256(key.view_of(), covered.view_of())
+    .Some(Node.new("reporting").with_children([Node.new("reporting_token").text("v", "2").with_bytes(token[0..16].to_vec())]))
 }
 
 pub fn device_sent(destination: str, message: [u8]) -> Vec<u8> {
@@ -146,6 +200,7 @@ pub fn device_sent(destination: str, message: [u8]) -> Vec<u8> {
     inner.message(2, message)
     let w = proto.Writer.new()
     w.message(31, inner.view_of())
+    if pb_find(message, 35) is .Some(info) { w.message(35, info.view_of()) }
     w.view_of().to_vec()
 }
 

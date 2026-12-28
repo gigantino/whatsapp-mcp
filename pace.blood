@@ -1,0 +1,217 @@
+namespace wamcp
+
+priv const HOUR: i64 = 3_600
+priv const DAY: i64 = 86_400
+priv const HOURLY_SENDS: i64 = 30
+priv const DAILY_SENDS: i64 = 100
+priv const DAILY_NEW_PEOPLE: i64 = 5
+priv const SAME_TEXT_CHATS: i64 = 5
+priv const SAME_TEXT_LENGTH: u64 = 20
+
+pub struct Pace {
+    pub online_until: u64 = 0
+    pub media_at: u64 = 0
+    pub hides_reading: Option<bool> = .None
+    pub group: Option<Node> = .None
+    pub group_until: u64 = 0
+}
+
+pub fn between(low: u64, high: u64) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let r = std.sys.Random.bytes(4)?
+    low + be_number(r.view_of()).to_u64() % (high - low + 1)
+}
+
+pub fn moment(mut db: bsqlite.Database, key: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    (std.num.parse_u64(get_text(mut db, key)?) ?? 0).to_i64()
+}
+
+pub fn put_moment(mut db: bsqlite.Database, key: str, at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    put(mut db, key, std.bytes.of_str("$at"))?
+}
+
+pub fn fresh_token(mut db: bsqlite.Database, to: Jid, now: i64) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    token_for(mut db, to, (now / TOKEN_WEEK - 3) * TOKEN_WEEK)?
+}
+
+priv fn sends_since(mut db: bsqlite.Database, at: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_int(db.query_params("SELECT COUNT(*) FROM outbox WHERE kind = 'send' AND state <> 'failed' AND at > ?1", [bsqlite.OwnedVal.Int(at)])?, 0, 0)
+}
+
+priv fn is_new(mut db: bsqlite.Database, chat: str, since: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.Int(since)]
+    cell_int(db.query_params("SELECT COUNT(*) FROM messages WHERE chat = ?1 AND (from_me = 0 OR at < ?2)", args)?, 0, 0) == 0
+}
+
+pub fn refusal(mut db: bsqlite.Database, chat: str, text: str, now: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hold = moment(mut db, "hold_until")?
+    if now < hold { return .Some("WhatsApp asked this account to slow down, so nothing is sent before ${when(hold)}") }
+    if sends_since(mut db, now - HOUR)? >= HOURLY_SENDS { return .Some("$HOURLY_SENDS messages went out in the last hour. This server stops there so WhatsApp doesn't ban the account. Try again later.") }
+    let today = now - DAY
+    if sends_since(mut db, today)? >= DAILY_SENDS { return .Some("$DAILY_SENDS messages went out in the last 24 hours. This server stops there so WhatsApp doesn't ban the account. Try again tomorrow.") }
+    let to = Jid.parse(chat)
+    if to.is_group() || to.user == Jid.parse(get_text(mut db, "own")?).user { return .None }
+    let lock = moment(mut db, "reach_until")?
+    let address = lid_of(mut db, to)? ?? to.clone()
+    if now < lock && fresh_token(mut db, address, now)?.is_empty() { return .Some("WhatsApp blocked this account from starting new chats until ${when(lock)}. Chats that are already active still work.") }
+    if is_new(mut db, chat, today)? {
+        let args = [bsqlite.OwnedVal.Int(today), bsqlite.OwnedVal.text(chat)]
+        let recent = db.query_params("SELECT DISTINCT chat FROM outbox WHERE kind = 'send' AND state <> 'failed' AND at > ?1 AND chat <> ?2 AND chat NOT LIKE '%@g.us'", args)?
+        let strangers: i64 = 0
+        for i in 0..recent.len() { if is_new(mut db, cell_text(recent, i, 0), today)? { strangers += 1 } }
+        if strangers >= DAILY_NEW_PEOPLE { return .Some("$DAILY_NEW_PEOPLE new people were written to in the last 24 hours and none of them has answered. This server stops there so WhatsApp doesn't ban the account.") }
+    }
+    if text.len() >= SAME_TEXT_LENGTH {
+        let args = [bsqlite.OwnedVal.Int(today), bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.text(text)]
+        let copies = db.query_params("SELECT COUNT(DISTINCT o.chat) FROM outbox o JOIN messages m ON m.chat = o.chat AND m.id = o.result WHERE o.kind = 'send' AND o.at > ?1 AND o.chat <> ?2 AND m.text = ?3", args)?
+        if cell_int(copies, 0, 0) >= SAME_TEXT_CHATS { return .Some("This exact text already went to $SAME_TEXT_CHATS other chats today, which looks like spam to WhatsApp. Write it differently for this person.") }
+    }
+    .None
+}
+
+pub fn typing_time(text: str) -> u64 {
+    let wait = 2_000 + text.len() * 1_000 / 12
+    if wait > 10_000 { 10_000 } else { wait }
+}
+
+pub fn Client.linger(mut c: Client, mut db: bsqlite.Database, millis: u64) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    let until = std.sys.Clock.now() + millis * 1_000_000
+    loop {
+        if c.ending is .Some(_) { fail .Closed }
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let left = until - now
+        c.step(mut db, if left < SECOND / 4 { left } else { SECOND / 4 })?
+    }
+}
+
+pub fn Client.show_presence(mut c: Client, mut db: bsqlite.Database, kind: str) needs { Online } fails { LinkError, bsqlite.Error } {
+    let rows = db.query_params("SELECT push_name FROM contacts WHERE jid = ?1", [bsqlite.OwnedVal.text(c.own.bare().to_text())])?
+    let name = cell_text(rows, 0, 0).replace("@", "")
+    if name.is_empty() { return }
+    c.link.send(Node.new("presence").text("type", kind).text("name", name))?
+}
+
+priv fn Client.come_online(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error } {
+    if c.pace.online_until == 0 {
+        let session = (std.sys.Clock.wall().ns / 1_000_000 + 3 * DAY * 1_000) % (7 * DAY * 1_000)
+        c.link.send(Node.new("ib").with_children([Node.new("unified_session").text("id", "$session")]))?
+        c.show_presence(mut db, "available")?
+    }
+    c.pace.online_until = std.sys.Clock.now() + 60 * SECOND
+}
+
+priv fn Client.hides_reading(mut c: Client) -> bool needs { Online } fails { LinkError } {
+    if c.pace.hides_reading is .Some(known) { return known }
+    let hidden = try {
+        let reply = c.ask("privacy", "get", Jid.server_only(), [Node.new("privacy")])?
+        let off = false
+        for n in (reply.child("privacy") ?? Node.new("privacy")).children() {
+            if n.attr("name") == "readreceipts" && n.attr("value") == "none" { off = true }
+        }
+        off
+    } catch {
+        LinkError.Refused(_) => true
+        e => fail e
+    }
+    c.pace.hides_reading = .Some(hidden)
+    hidden
+}
+
+priv fn Client.mark_read(mut c: Client, mut db: bsqlite.Database, to: Jid, chat: str) needs { Online } fails { LinkError, bsqlite.Error } {
+    let name = [bsqlite.OwnedVal.text(chat)]
+    let unread = cell_int(db.query_params("SELECT unread FROM chats WHERE jid = ?1", name)?, 0, 0)
+    if unread < 1 { return }
+    let kind = if c.hides_reading()? { "read-self" } else { "read" }
+    let by_lid = to.is_group() && c.group_info(mut db, to)?.attr("addressing_mode") == "lid"
+    let args = [bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.Int(if unread > 100 { 100 } else { unread })]
+    let rows = db.query_params("SELECT sender, id FROM messages WHERE chat = ?1 AND from_me = 0 ORDER BY at DESC, rowid DESC LIMIT ?2", args)?
+    let senders: Vec<str> = []
+    for i in 0..rows.len() { if !senders.contains(cell_text(rows, i, 0)) { senders.push(cell_text(rows, i, 0)) } }
+    for sender in senders {
+        let ids: Vec<str> = []
+        for i in 0..rows.len() { if cell_text(rows, i, 0) == sender { ids.push(cell_text(rows, i, 1)) } }
+        let receipt = Node.new("receipt").text("id", ids[0]).text("type", kind).jid("to", to).text("t", "${now_s()}")
+        if to.is_group() {
+            let who = Jid.parse(sender)
+            receipt = receipt.jid("participant", if by_lid { lid_of(mut db, who)? ?? who.clone() } else { who.clone() })
+        }
+        let more = [Node.new("item").text("id", ids[i]) for i in 1..ids.len()]
+        if !more.is_empty() { receipt = receipt.with_children([Node.new("list").with_children(more)]) }
+        c.link.send(receipt)?
+    }
+    let _ = db.exec_params("UPDATE chats SET unread = 0 WHERE jid = ?1", name)?
+}
+
+pub fn Client.write_like_a_person(mut c: Client, mut db: bsqlite.Database, to: Jid, chat: str, text: str) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    c.come_online(mut db)?
+    c.linger(mut db, between(500, 1_500)?)?
+    c.mark_read(mut db, to, chat)?
+    if c.is_me(to) { return }
+    c.linger(mut db, between(500, 1_500)?)?
+    c.link.send(Node.new("chatstate").jid("to", to).with_children([Node.new("composing")]))?
+    let typing = typing_time(text)
+    c.linger(mut db, between(typing * 8 / 10, typing * 12 / 10)?)?
+    c.link.send(Node.new("chatstate").jid("to", to).with_children([Node.new("paused")]))?
+}
+
+@derive(std.Json)
+priv struct Lock { is_active: bool = false, time_enforcement_ends: str = "" }
+
+@derive(std.Json)
+priv struct LockNews { xwa2_notify_account_reachout_timelock: Option<Lock> = .None }
+
+@derive(std.Json)
+priv struct LockNotice { data: LockNews }
+
+pub fn learn_lock(mut db: bsqlite.Database, notice: [u8], now: i64) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let news = std.json.decode_bytes<LockNotice>(notice) ?? return
+    let .Some(lock) = news.data.xwa2_notify_account_reachout_timelock else { return }
+    let until: i64 = 0
+    if lock.is_active {
+        until = (std.num.parse_u64(lock.time_enforcement_ends) ?? 0).to_i64()
+        if until == 0 { until = now + DAY }
+        log("WhatsApp blocked new chats until ${when(until)}")
+    } else { log("WhatsApp allows new chats again") }
+    put_moment(mut db, "reach_until", until)?
+}
+
+pub fn learn_refusal(mut db: bsqlite.Database, code: str, now: i64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    log("WhatsApp refused a message, code $code")
+    if code == "463" {
+        if moment(mut db, "reach_until")? < now { put_moment(mut db, "reach_until", now + DAY)? }
+        return "WhatsApp is not letting this account start new chats right now. Don't try this person again today."
+    }
+    if code == "429" {
+        put_moment(mut db, "hold_until", now + HOUR)?
+        return "WhatsApp asked this account to slow down. Nothing more is sent for an hour."
+    }
+    "WhatsApp refused the message (code $code)"
+}
+
+pub fn read_revision(page: str) -> Option<u64> {
+    let at = page.find("client_revision") ?? return .None
+    let digits = ""
+    for x in std.bytes.of_str(page[at + 15..page.len()]) {
+        if x >= '0' && x <= '9' { digits.push_byte(x) } else if !digits.is_empty() || (x != '\\' && x != '"' && x != ':' && x != ' ') { break }
+    }
+    let found = std.num.parse_u64(digits) ?? return .None
+    .Some(found)
+}
+
+pub fn web_revision(mut db: bsqlite.Database) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let now = now_s()
+    if now > moment(mut db, "revision_at")? + DAY {
+        put_moment(mut db, "revision_at", now)?
+        try {
+            let ask = http.ClientRequest.get("https://web.whatsapp.com/sw.js").with_max_response_bytes(4_194_304)
+                .with_timeout(http.ClientTimeout { headers_ms: 10_000, total_ms: 20_000, idle_ms: 10_000 })
+            let page = http.Client.execute(ask)?
+            if read_revision(std.text.from_utf8_lossy(page.body.view_of())) is .Some(found) { put_moment(mut db, "revision", found.to_i64())? }
+        } catch {
+            bsqlite.Error.Corrupt => fail bsqlite.Error.Corrupt
+            _ => log("could not read the current WhatsApp Web version")
+        }
+    }
+    let known = moment(mut db, "revision")?.to_u64()
+    if known > WEB_VERSION[2] { known } else { WEB_VERSION[2] }
+}

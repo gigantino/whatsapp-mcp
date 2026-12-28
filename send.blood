@@ -168,8 +168,8 @@ priv fn Client.build_direct(mut c: Client, mut db: bsqlite.Database, to: Jid, mo
     let (parts, introduced) = c.seal_for_all(mut db, devices, message, device_sent(to.to_text(), message).view_of(), quiet)?
     let content: Vec<Node> = [Node.new("participants").with_children(parts)]
     if introduced { content.push(Client.identity_node(mut db)?) }
-    let week = now_s() / TOKEN_WEEK
-    let token = token_for(mut db, to, (week - 3) * TOKEN_WEEK)?
+    if report_token(message, head.attr("id"), c.lid, to) is .Some(report) { content.push(report) }
+    let token = fresh_token(mut db, to, now_s())?
     let salt = get(mut db, "nct_salt")?
     if !token.is_empty() {
         content.push(Node.new("tctoken").with_bytes(token))
@@ -195,6 +195,7 @@ priv fn Client.build_group(mut c: Client, mut db: bsqlite.Database, to: Jid, mov
     let content: Vec<Node> = [Node.new("participants").with_children(parts)]
     if introduced { content.push(Client.identity_node(mut db)?) }
     content.push(Node.new("enc").text("v", "2").text("type", "skmsg").with_bytes(sealed))
+    if report_token(message, head.attr("id"), if by_lid { c.lid.clone() } else { c.own.clone() }, to) is .Some(report) { content.push(report) }
     let node = head.text("phash", participant_hash(devices))
     if by_lid { node = node.text("addressing_mode", "lid") }
     node.with_children(content)
@@ -220,10 +221,11 @@ pub fn Client.deliver(mut c: Client, mut db: bsqlite.Database, to: Jid, kind: st
     c.link.send(node)?
     let ack = c.answer_to(id)?
     let problem = ack.attr("error")
-    if !problem.is_empty() && problem != "0" { fail LinkError.Refused("WhatsApp refused the message (code $problem)") }
+    if !problem.is_empty() && problem != "0" { fail LinkError.Refused(learn_refusal(mut db, problem, at)?) }
     if read_body(message) is .Some(body) {
         save_message(mut db, Stamp { chat: to.clone(), sender: c.own.bare(), id: id.clone(), from_me: true, at }, body, true)?
     }
+    c.pace.online_until = std.sys.Clock.now() + between(12_000, 25_000)? * 1_000_000
     if !to.is_group() && !c.is_me(to) { c.share_token(mut db, to)? }
     id
 }
