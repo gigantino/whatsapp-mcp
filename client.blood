@@ -18,6 +18,8 @@ pub struct Client {
     code_until: u64
     heard_at: u64
     ping_at: u64
+    pub media_servers: Option<Node>
+    pub media_until: u64
     catching_up: bool
     missed: u64
     missed_at: u64
@@ -33,12 +35,12 @@ pub fn Client.start(move link: Link, move account: Account, own: Jid, lid: Jid, 
     let now = std.sys.Clock.now()
     Client {
         link, account, own: own.clone(), lid: lid.clone(), ending: .None, ready: false, queue: [], prefix: prefix.clone(), count: 0
-        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND, catching_up: false, missed: 0, missed_at: 0
+        retries: Map.new<str, u64>(), resends: Map.new<str, u64>(), codes: [], code_until: 0, heard_at: now, ping_at: now + 25 * SECOND, media_servers: .None, media_until: 0, catching_up: false, missed: 0, missed_at: 0
     }
 }
 
 pub fn Client.close(move c: Client) needs { Online } {
-    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _, catching_up: _, missed: _, missed_at: _ } = move c
+    let Client { link, account: _, own: _, lid: _, ending: _, ready: _, queue: _, prefix: _, count: _, retries: _, resends: _, codes: _, code_until: _, heard_at: _, ping_at: _, media_servers: _, media_until: _, catching_up: _, missed: _, missed_at: _ } = move c
     Link.shut(move link)
 }
 

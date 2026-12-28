@@ -1,6 +1,6 @@
 namespace wamcp
 
-priv const TABLES: [str; 15] = [
+priv const TABLES: [str; 16] = [
     "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS prekeys (id INTEGER PRIMARY KEY, secret BLOB NOT NULL, uploaded INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS sessions (addr TEXT PRIMARY KEY, record BLOB NOT NULL)",
@@ -10,11 +10,12 @@ priv const TABLES: [str; 15] = [
     "CREATE TABLE IF NOT EXISTS tokens (user TEXT PRIMARY KEY, token BLOB NOT NULL, at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS contacts (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', push_name TEXT NOT NULL DEFAULT '')",
-    "CREATE TABLE IF NOT EXISTS messages (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, from_me INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, quoted TEXT NOT NULL, edited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, id))",
+    "CREATE TABLE IF NOT EXISTS messages (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, from_me INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, quoted TEXT NOT NULL, photo TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, id))",
     "CREATE INDEX IF NOT EXISTS messages_chat_at ON messages (chat, at)",
     "CREATE INDEX IF NOT EXISTS messages_at ON messages (at)",
     "CREATE TABLE IF NOT EXISTS reactions (chat TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (chat, id, sender))",
     "CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY, chat TEXT NOT NULL, body BLOB NOT NULL, at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS media (chat TEXT NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL, key BLOB NOT NULL, sha BLOB NOT NULL, enc_sha BLOB NOT NULL, data BLOB, tries INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (chat, id))",
     "CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, chat TEXT NOT NULL, arg TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '')",
 ]
 
@@ -54,9 +55,14 @@ pub fn create_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     for sql in TABLES { let _ = db.exec(sql)? }
 }
 
-pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn join_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw_trusted(path)?
     db.set_busy_timeout(std.time.seconds(10))
+    db
+}
+
+pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = join_store(path)?
     let ready: Result<(), bsqlite.Error> = try {
         let _ = db.exec("PRAGMA journal_mode = WAL")?
         create_tables(mut db)?
@@ -246,6 +252,7 @@ pub fn learn_lid(mut db: bsqlite.Database, one: Jid, other: Jid) needs { std.sys
     let _ = db.exec_params("INSERT OR REPLACE INTO lids (lid, pn) VALUES (?1, ?2)", args)?
     for sql in [
         "UPDATE OR REPLACE messages SET chat = ?2 WHERE chat = ?1",
+        "UPDATE OR REPLACE media SET chat = ?2 WHERE chat = ?1",
         "UPDATE messages SET sender = ?2 WHERE sender = ?1",
         "UPDATE OR REPLACE reactions SET chat = ?2 WHERE chat = ?1",
         "UPDATE OR REPLACE reactions SET sender = ?2 WHERE sender = ?1",
@@ -297,7 +304,8 @@ pub fn save_message(mut db: bsqlite.Database, stamp: Stamp, body: Body, live: bo
         }
         .Delete(target) => {
             let args = [t(chat), t(target), t(sender), bsqlite.OwnedVal.bool(stamp.chat.is_group())]
-            let _ = db.exec_params("UPDATE messages SET kind = 'deleted', text = '' WHERE chat = ?1 AND id = ?2 AND (sender = ?3 OR ?4)", args)?
+            let _ = db.exec_params("UPDATE messages SET kind = 'deleted', text = '', photo = '' WHERE chat = ?1 AND id = ?2 AND (sender = ?3 OR ?4)", args)?
+            let _ = db.exec("DELETE FROM media WHERE EXISTS (SELECT 1 FROM messages m WHERE m.chat = media.chat AND m.id = media.id AND m.kind = 'deleted')")?
         }
         .New => {
             let args = [
@@ -305,6 +313,7 @@ pub fn save_message(mut db: bsqlite.Database, stamp: Stamp, body: Body, live: bo
                 t(body.kind), t(body.text), t(body.quoted),
             ]
             let added = db.exec_params("INSERT OR IGNORE INTO messages (chat, id, sender, from_me, at, kind, text, quoted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", args)?
+            if body.media is .Some(m) { save_media(mut db, chat, stamp.id, m)? }
             if live && added > 0 { touch_chat(mut db, chat, stamp.at, if stamp.from_me { 0 } else { 1 })? }
         }
     }

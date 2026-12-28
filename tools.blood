@@ -37,8 +37,8 @@ pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
     let dates = r#""after":{"type":"string","description":"Only messages newer than this UTC time, such as 2026-12-26T10:00:00Z"},"before":{"type":"string","description":"Only messages older than this UTC time"}"#
     mcp.Catalog.new(tools: [
         tool("list_chats", "Lists chats, newest first, with unread counts and the last message. With a query, finds people and groups by name or number.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Part of a name or number\"},$limit}}", true)?,
-        tool("read_messages", "Reads the latest messages of one chat, or of every chat when none is given, oldest first.", "{\"type\":\"object\",\"properties\":{$chat,$limit,$dates}}", true)?,
-        tool("search_messages", "Finds messages that contain some text, in one chat or in all of them. Accents and capital letters don't matter.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},$chat,$limit,$dates},\"required\":[\"text\"]}", true)?,
+        tool("read_messages", "Reads the latest messages of one chat, or of every chat when none is given, oldest first. Voice notes show their length, then what was said. Photos have a short description written by a computer, which can be wrong.", "{\"type\":\"object\",\"properties\":{$chat,$limit,$dates}}", true)?,
+        tool("search_messages", "Finds messages, voice notes and photos that contain some text, in one chat or in all of them. Accents and capital letters don't matter.", "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},$chat,$limit,$dates},\"required\":[\"text\"]}", true)?,
         tool("send_message", "Sends a text message, optionally as a reply.", "{\"type\":\"object\",\"properties\":{$chat,\"text\":{\"type\":\"string\"},\"reply_to\":{\"type\":\"string\",\"description\":\"The id of the message to answer\"}},\"required\":[\"chat\",\"text\"]}", false)?,
     ])?
 }

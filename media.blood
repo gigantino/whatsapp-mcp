@@ -1,0 +1,100 @@
+namespace wamcp
+
+pub struct Media { pub chat: str, pub id: str, pub source: Remote, pub data: Vec<u8>, pub tries: i64 }
+
+@derive(std.Json)
+priv struct Question {
+    @std.Json(omit_empty: true)
+    audio: str = ""
+    @std.Json(omit_empty: true)
+    image: str = ""
+}
+
+@derive(std.Json)
+priv struct Words { text: str = "" }
+
+@derive(std.Json)
+priv struct Reading { result: Words }
+
+priv const MEDIA_TRIES: i64 = 7
+priv const MEDIA_HELD: i64 = 5
+
+priv fn name_media(chat: str, id: str) -> Vec<bsqlite.OwnedVal> { [bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.text(id)] }
+
+pub fn save_media(mut db: bsqlite.Database, chat: str, id: str, m: Remote) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [
+        bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(m.path),
+        bsqlite.OwnedVal.blob(m.key.view_of()), bsqlite.OwnedVal.blob(m.sha.view_of()), bsqlite.OwnedVal.blob(m.enc_sha.view_of()),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO media (chat, id, path, key, sha, enc_sha) SELECT chat, id, ?3, ?4, ?5, ?6 FROM messages WHERE chat = ?1 AND id = ?2 AND ((kind IN ('voice', 'audio') AND text NOT LIKE '%: %') OR (kind = 'image' AND photo = ''))", args)?
+}
+
+pub fn next_media(mut db: bsqlite.Database, downloaded: bool, now: i64) -> Option<Media> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.bool(downloaded), bsqlite.OwnedVal.Int(now)]
+    let rows = db.query_params("SELECT x.chat, x.id, x.path, x.key, x.sha, x.enc_sha, x.data, x.tries, m.kind FROM media x JOIN messages m ON m.chat = x.chat AND m.id = x.id WHERE (x.data IS NOT NULL) = ?1 AND x.due <= ?2 ORDER BY m.at DESC LIMIT 1", args)?
+    if rows.is_empty() { return .None }
+    let keys = if cell_text(rows, 0, 8) == "image" { "Image" } else { "Audio" }
+    let source = Remote { keys: keys.clone(), path: cell_text(rows, 0, 2), key: cell_blob(rows, 0, 3), sha: cell_blob(rows, 0, 4), enc_sha: cell_blob(rows, 0, 5) }
+    .Some(Media { chat: cell_text(rows, 0, 0), id: cell_text(rows, 0, 1), source, data: cell_blob(rows, 0, 6), tries: cell_int(rows, 0, 7) })
+}
+
+pub fn wants_media(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    cell_int(db.query("SELECT COUNT(*) FROM media WHERE data IS NOT NULL")?, 0, 0) < MEDIA_HELD
+}
+
+pub fn keep_media(mut db: bsqlite.Database, m: Media, data: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args = [bsqlite.OwnedVal.text(m.chat), bsqlite.OwnedVal.text(m.id), bsqlite.OwnedVal.blob(data)]
+    let _ = db.exec_params("UPDATE media SET data = ?3, tries = 0, due = 0 WHERE chat = ?1 AND id = ?2", args)?
+}
+
+pub fn drop_media(mut db: bsqlite.Database, chat: str, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM media WHERE chat = ?1 AND id = ?2", name_media(chat, id))?
+}
+
+pub fn postpone_media(mut db: bsqlite.Database, m: Media, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if m.tries + 1 >= MEDIA_TRIES { return drop_media(mut db, m.chat, m.id)? }
+    let wait: i64 = 60
+    for _ in 0..m.tries { wait *= 4 }
+    let args = [bsqlite.OwnedVal.text(m.chat), bsqlite.OwnedVal.text(m.id), bsqlite.OwnedVal.Int(now + wait)]
+    let _ = db.exec_params("UPDATE media SET tries = tries + 1, due = ?3 WHERE chat = ?1 AND id = ?2", args)?
+}
+
+pub fn write_reading(mut db: bsqlite.Database, m: Media, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let words = text.trim().clone()
+    db.transaction({ mut tx =>
+        if !words.is_empty() {
+            let args = [bsqlite.OwnedVal.text(m.chat), bsqlite.OwnedVal.text(m.id), bsqlite.OwnedVal.text(words)]
+            let _ = tx.exec_params("UPDATE messages SET text = text || ': ' || ?3 WHERE chat = ?1 AND id = ?2 AND kind IN ('voice', 'audio')", args)?
+            let _ = tx.exec_params("UPDATE messages SET photo = ?3 WHERE chat = ?1 AND id = ?2 AND kind = 'image'", args)?
+        }
+        drop_media(mut tx, m.chat, m.id)?
+    })?
+}
+
+pub struct Transcriber { pub url: str, pub key: str }
+
+priv fn Transcriber.read(t: Transcriber, m: Media) -> Option<str> needs { http.Client, std.sys.Stdio } {
+    try {
+        let data = std.enc.base64_str(m.data.view_of(), .Standard)
+        let body = std.json.encode(if m.source.keys == "Image" { Question { image: data } } else { Question { audio: data } })
+        let req = http.ClientRequest.post(t.url)
+            .with_text_body(body)
+            .with_header("Content-Type", "application/json")?
+            .with_header("Authorization", "Bearer ${t.key}")?
+            .with_timeout(http.ClientTimeout { headers_ms: 120_000, total_ms: 150_000, idle_ms: 120_000 })
+        let answer = http.Client.execute(req)?
+        if answer.status != 200 { log("the transcriber answered ${answer.status}"); return .None }
+        let reading = std.json.decode_bytes<Reading>(answer.body.view_of())?
+        .Some(reading.result.text.clone())
+    } catch { _ => { log("the transcriber could not be reached"); .None } }
+}
+
+pub fn run_transcriber(mut db: bsqlite.Database, t: Transcriber) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    while !t.url.is_empty() {
+        let .Some(m) = next_media(mut db, true, now_s())? else { rest(1); continue }
+        match t.read(m) {
+            .Some(text) => write_reading(mut db, m, text)?
+            .None => postpone_media(mut db, m, now_s())?
+        }
+    }
+}

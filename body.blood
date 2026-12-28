@@ -12,7 +12,11 @@ pub struct Body {
     pub text: str
     pub quoted: str
     pub change: Change
+    pub media: Option<Remote>
 }
+
+priv const LONGEST_AUDIO: u64 = 1800
+priv const LARGEST_IMAGE: u64 = 5_242_880
 
 priv const WRAPPERS: [u64; 21] = [37, 40, 53, 55, 58, 59, 62, 74, 87, 90, 91, 92, 93, 95, 96, 99, 101, 103, 104, 106, 118]
 
@@ -35,7 +39,7 @@ priv fn quoted_in(m: [u8]) -> str {
 }
 
 priv fn plain(kind: str, text: str) -> Body {
-    Body { kind: kind.clone(), text: text.clone(), quoted: "", change: .New }
+    Body { kind: kind.clone(), text: text.clone(), quoted: "", change: .New, media: .None }
 }
 
 pub fn read_body(data: [u8]) -> Option<Body> {
@@ -47,7 +51,10 @@ pub fn read_body(data: [u8]) -> Option<Body> {
     }
     if pb_find(m, 3) is .Some(x) {
         let v = x.view_of()
-        return .Some(Body { quoted: quoted_in(v), ..plain("image", pb_text(v, 3)) })
+        let remote = Remote { keys: "Image", path: pb_text(v, 11), key: pb_bytes(v, 8), sha: pb_bytes(v, 4), enc_sha: pb_bytes(v, 9) }
+        let hidden = pb_flag(v, 25) || remote.path.is_empty() || (pb_uint(v, 5) ?? 0) > LARGEST_IMAGE
+        let media: Option<Remote> = if hidden { .None } else { .Some(remote) }
+        return .Some(Body { quoted: quoted_in(v), media, ..plain("image", pb_text(v, 3)) })
     }
     for field in [9u64, 66u64] {
         if pb_find(m, field) is .Some(x) {
@@ -59,7 +66,9 @@ pub fn read_body(data: [u8]) -> Option<Body> {
         let v = x.view_of()
         let kind = if pb_flag(v, 6) { "voice" } else { "audio" }
         let seconds = pb_uint(v, 5) ?? 0
-        return .Some(Body { quoted: quoted_in(v), ..plain(kind, "${seconds}s") })
+        let remote = Remote { keys: "Audio", path: pb_text(v, 9), key: pb_bytes(v, 7), sha: pb_bytes(v, 3), enc_sha: pb_bytes(v, 8) }
+        let media: Option<Remote> = if remote.path.is_empty() || seconds > LONGEST_AUDIO { .None } else { .Some(remote) }
+        return .Some(Body { quoted: quoted_in(v), media, ..plain(kind, "${seconds}s") })
     }
     if pb_find(m, 7) is .Some(x) {
         let v = x.view_of()

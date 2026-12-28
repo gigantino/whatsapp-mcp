@@ -1,6 +1,6 @@
 namespace wamcp
 
-priv struct Setup { data: str, bind: u32, port: u16 }
+priv struct Setup { data: str, bind: u32, port: u16, transcriber: Transcriber }
 
 priv fn setup() -> Option<Setup> needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -8,7 +8,8 @@ priv fn setup() -> Option<Setup> needs { std.sys.Env } {
     let address = std.sys.Env.var("WHATSAPP_BIND") ?? "127.0.0.1"
     let bind = match http.parse_ip(address) { .Some(.V4 { addr }) => addr, _ => return .None }
     let port = (std.num.parse_u64(std.sys.Env.var("WHATSAPP_PORT") ?? "8790") ?? return .None).to_u16()
-    .Some(Setup { data, bind, port })
+    let transcriber = Transcriber { url: std.sys.Env.var("TRANSCRIBE_URL") ?? "", key: std.sys.Env.var("TRANSCRIBE_KEY") ?? "" }
+    .Some(Setup { data, bind, port, transcriber })
 }
 
 priv fn read_token(path: str) -> str needs { std.sys.Fs } {
@@ -31,7 +32,7 @@ pub fn main() -> u8 {
                 scope {
                     let engine = fork {
                         try {
-                            let engine_db = open_store(path)?
+                            let engine_db = join_store(path)?
                             defer bsqlite.Database.close(move engine_db)
                             run_engine(mut engine_db, Endpoint {}, .None)?
                         } catch {
@@ -41,6 +42,14 @@ pub fn main() -> u8 {
                         std.sys.Process.exit(1)
                     }
                     defer std.tasks.Task.cancel(move engine)
+                    let scribe = fork {
+                        try {
+                            let media_db = join_store(path)?
+                            defer bsqlite.Database.close(move media_db)
+                            run_transcriber(mut media_db, s.transcriber)?
+                        } catch { e => { log("database error: $e"); std.sys.Process.exit(1) } }
+                    }
+                    defer std.tasks.Task.cancel(move scribe)
                     let options = http.ServeOptions { addr: s.bind, config: http.Config { max_body: 2_097_152 } }
                     http.serve_with(s.port, options, |_ms: u64| -> http.TickAction { .Continue })?
                 }

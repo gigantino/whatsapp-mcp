@@ -28,6 +28,8 @@ pub struct MessageRow {
     pub kind: str
     pub text: str
     @std.Json(omit_empty: true)
+    pub photo: str
+    @std.Json(omit_empty: true)
     pub reply_to: Option<str>
     pub edited: bool
     pub reactions: Vec<ReactionRow>
@@ -79,7 +81,8 @@ pub fn clipped(text: str, most: u64) -> str {
 
 priv fn last_row(mut db: bsqlite.Database, chat: str) -> Option<LastRow> needs { std.sys.Fs } fails { bsqlite.Error } {
     for m in message_rows(mut db, chat, "", Span {}, 1)? {
-        return .Some(LastRow { from: m.from_name.clone(), kind: m.kind.clone(), text: clipped(m.text, 200) })
+        let text = if m.text.is_empty() { m.photo.clone() } else { m.text.clone() }
+        return .Some(LastRow { from: m.from_name.clone(), kind: m.kind.clone(), text: clipped(text, 200) })
     }
     .None
 }
@@ -151,12 +154,12 @@ pub fn message_rows(mut db: bsqlite.Database, chat: str, text: str, span: Span, 
     let wanted = fold(text)
     let most = if wanted.is_empty() { limit } else { -1 }
     let args = [v(chat), bsqlite.OwnedVal.Int(span.after), bsqlite.OwnedVal.Int(span.before), bsqlite.OwnedVal.Int(most)]
-    let columns = if wanted.is_empty() { "rowid" } else { "rowid, text" }
+    let columns = if wanted.is_empty() { "rowid" } else { "rowid, text, photo" }
     let source = if chat.is_empty() { "?1 = ''" } else { "chat = ?1" }
     let found = db.query_params("SELECT $columns FROM messages WHERE $source AND at > ?2 AND at < ?3 ORDER BY at DESC, rowid DESC LIMIT ?4", args)?
     for i in 0..found.len() {
         if picked.len() == limit.to_u64() { break }
-        if wanted.is_empty() || fold(cell_text(found, i, 1)).contains(wanted) { picked.push(cell_int(found, i, 0)) }
+        if wanted.is_empty() || fold("${cell_text(found, i, 1)}\n${cell_text(found, i, 2)}").contains(wanted) { picked.push(cell_int(found, i, 0)) }
     }
     picked.reverse()
     let out: Vec<MessageRow> = []
@@ -165,7 +168,7 @@ pub fn message_rows(mut db: bsqlite.Database, chat: str, text: str, span: Span, 
 }
 
 priv fn message_row(mut db: bsqlite.Database, row: i64) -> MessageRow needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT id, chat, sender, from_me, at, kind, text, quoted, edited FROM messages WHERE rowid = ?1", [bsqlite.OwnedVal.Int(row)])?
+    let rows = db.query_params("SELECT id, chat, sender, from_me, at, kind, text, quoted, edited, photo FROM messages WHERE rowid = ?1", [bsqlite.OwnedVal.Int(row)])?
     let id = cell_text(rows, 0, 0)
     let chat = cell_text(rows, 0, 1)
     let sender = cell_text(rows, 0, 2)
@@ -178,7 +181,7 @@ priv fn message_row(mut db: bsqlite.Database, row: i64) -> MessageRow needs { st
         chat_name: name_of(mut db, chat)?
         from_name: if from_me { "me" } else { name_of(mut db, sender)? }
         text: with_names(mut db, cell_text(rows, 0, 6))?
-        id, chat, from: sender, from_me, at: when(cell_int(rows, 0, 4)), kind: cell_text(rows, 0, 5)
+        id, chat, from: sender, from_me, at: when(cell_int(rows, 0, 4)), kind: cell_text(rows, 0, 5), photo: cell_text(rows, 0, 9)
         reply_to: if quoted.is_empty() { .None } else { .Some(quoted) }
         edited: cell_int(rows, 0, 8) != 0, reactions
     }

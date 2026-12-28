@@ -4,7 +4,7 @@ priv fn stamp(chat: str, sender: str, id: str, from_me: bool, at: i64) -> Stamp 
     Stamp { chat: Jid.parse(chat), sender: Jid.parse(sender), id: id.clone(), from_me, at }
 }
 
-priv fn said(text: str) -> Body { read_body(text_message(text, "", "", "").view_of()) ?? Body { kind: "", text: "", quoted: "", change: .New } }
+priv fn said(text: str) -> Body { read_body(text_message(text, "", "", "").view_of()) ?? Body { kind: "", text: "", quoted: "", change: .New, media: .None } }
 
 test "an account is created once and survives reloading" {
     provide { std.sys.Host } {
@@ -88,6 +88,58 @@ test "a chat search also finds people without a chat, once" {
         assert chat_rows(mut db, "anna", 30)?.len() == 3
         assert chat_rows(mut db, "anna", 2)?.len() == 2
         assert chat_rows(mut db, "", 30)?.len() == 1
+    }
+}
+
+test "a voice note becomes its length and what was said" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let audio = proto.Writer.new()
+        audio.uint64(5, 12)
+        audio.uint64(6, 1)
+        audio.bytes(7, "key")
+        audio.string(9, "/v/note")
+        let message = proto.Writer.new()
+        message.message(8, audio.view_of())
+        let note = read_body(message.view_of()) ?? fail bsqlite.Error.Corrupt
+        for id in ["V1", "V2"] { save_message(mut db, stamp("77@lid", "77@lid", id, false, 100), note, true)? }
+        learn_lid(mut db, Jid.parse("41790000000@s.whatsapp.net"), Jid.parse("77@lid"))?
+        save_message(mut db, stamp("77@lid", "77@lid", "X", false, 101), Body { change: .Delete("V2"), ..said("") }, true)?
+        let waiting = next_media(mut db, false, 200)? ?? fail bsqlite.Error.Corrupt
+        assert waiting.id == "V1" && waiting.source.path == "/v/note"
+        postpone_media(mut db, waiting, 200)?
+        assert next_media(mut db, false, 259)? is .None
+        keep_media(mut db, waiting, "sound")?
+        let ready = next_media(mut db, true, 260)? ?? fail bsqlite.Error.Corrupt
+        assert ready.data == joined([std.bytes.of_str("sound")])
+        write_reading(mut db, ready, " ciao a tutti ")?
+        save_message(mut db, stamp("77@lid", "77@lid", "V1", false, 100), note, false)?
+        assert cell_text(db.query("SELECT text FROM messages WHERE id = 'V1'")?, 0, 0) == "12s: ciao a tutti"
+        assert cell_int(db.query("SELECT COUNT(*) FROM media")?, 0, 0) == 0
+    }
+}
+
+test "a photo gets a description that searches find" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let image = proto.Writer.new()
+        image.string(3, "guarda")
+        image.bytes(8, "key")
+        image.string(11, "/v/photo")
+        let message = proto.Writer.new()
+        message.message(3, image.view_of())
+        let photo = read_body(message.view_of()) ?? fail bsqlite.Error.Corrupt
+        save_message(mut db, stamp("1@s.whatsapp.net", "1@s.whatsapp.net", "P", false, 100), photo, true)?
+        let waiting = next_media(mut db, false, 200)? ?? fail bsqlite.Error.Corrupt
+        assert waiting.source.keys == "Image"
+        write_reading(mut db, waiting, "A receipt from a café, total 12.50")?
+        let found = message_rows(mut db, "", "CAFE", Span {}, 10)?
+        assert found.len() == 1
+        assert found[0].text == "guarda" && found[0].photo == "A receipt from a café, total 12.50"
     }
 }
 

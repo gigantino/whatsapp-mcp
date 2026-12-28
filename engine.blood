@@ -2,33 +2,48 @@ namespace wamcp
 
 const MEDIA_LIMIT: u64 = 100_663_296
 const JOB_PATIENCE: i64 = 60
+const MEDIA_SERVERS_LAST: u64 = 300
+
+priv fn Client.find_media_servers(mut c: Client) -> Node needs { Online } fails { LinkError, MediaError } {
+    let now = std.sys.Clock.now()
+    if now < c.media_until && c.media_servers is .Some(known) { return known.clone() }
+    let reply = c.ask("w:m", "set", Jid.server_only(), [Node.new("media_conn")])?
+    let found = reply.child("media_conn") ?? fail MediaError.Unavailable("no media servers")
+    c.media_servers = .Some(found.clone())
+    c.media_until = now + MEDIA_SERVERS_LAST * SECOND
+    found.clone()
+}
 
 pub fn Client.download(mut c: Client, m: Remote) -> Vec<u8> needs { Online } fails { LinkError, MediaError } {
     if !m.path.starts_with("/") { fail MediaError.Unavailable("no download address") }
-    let reply = c.ask("w:m", "set", Jid.server_only(), [Node.new("media_conn")])?
-    let conn = reply.child("media_conn") ?? fail MediaError.Unavailable("no media servers")
+    let conn = c.find_media_servers()?
+    let kind = match m.keys { "History" => "md-msg-hist", "Audio" => "audio", "Image" => "image", _ => "md-app-state" }
+    let gone = false
     let hash = std.enc.base64_str(m.enc_sha.view_of(), .Url)
     let last = "no media servers"
     for host in conn.children() {
         if host.tag != "host" { continue }
-        let url = "https://${host.attr("hostname")}${m.path}&hash=$hash&mms-type=${if m.keys == "History" { "md-msg-hist" } else { "md-app-state" }}&__wa-mms="
+        let url = "https://${host.attr("hostname")}${m.path}&hash=$hash&mms-type=$kind&__wa-mms="
         let got = try {
             let req = http.ClientRequest.get(url)
                 .with_header("Origin", "https://web.whatsapp.com")?
                 .with_header("Referer", "https://web.whatsapp.com/")?
                 .with_max_response_bytes(MEDIA_LIMIT)
             let answer = http.Client.execute(req)?
-            if answer.status == 403 || answer.status == 404 || answer.status == 410 { fail MediaError.Unavailable("the file is no longer on WhatsApp's servers") }
+            if answer.status == 403 || answer.status == 404 || answer.status == 410 { fail MediaError.Gone }
             if answer.status != 200 { fail MediaError.Unavailable("the media server answered ${answer.status}") }
             answer.body.clone()
         } catch {
             MediaError.Unavailable(why) => { last = why; continue }
+            MediaError.Gone => { gone = true; continue }
             MediaError.Tampered => { last = "damaged file"; continue }
             _ => { last = "the media server could not be reached"; continue }
         }
         c.heard_at = std.sys.Clock.now()
         return open_media(m.key.view_of(), m.keys, got.view_of(), m.sha.view_of(), m.enc_sha.view_of())?
     }
+    c.media_until = 0
+    if gone { fail MediaError.Gone }
     fail MediaError.Unavailable(last)
 }
 
@@ -46,13 +61,13 @@ priv fn Client.run_history(mut c: Client, mut db: bsqlite.Database, text: str) n
     log("history part added, ${pb_uint(n, 9) ?? 0}% done")
 }
 
-priv struct Known { sender: Jid, text: str }
+priv struct Known { sender: Jid, kind: str, text: str }
 
 priv fn known_message(mut db: bsqlite.Database, chat: str, id: str) -> Option<Known> needs { std.sys.Fs } fails { bsqlite.Error } {
     let args = [bsqlite.OwnedVal.text(chat), bsqlite.OwnedVal.text(id)]
-    let rows = db.query_params("SELECT sender, text FROM messages WHERE chat = ?1 AND id = ?2", args)?
+    let rows = db.query_params("SELECT sender, kind, text FROM messages WHERE chat = ?1 AND id = ?2", args)?
     if rows.is_empty() { return .None }
-    .Some(Known { sender: Jid.parse(cell_text(rows, 0, 0)), text: cell_text(rows, 0, 1) })
+    .Some(Known { sender: Jid.parse(cell_text(rows, 0, 0)), kind: cell_text(rows, 0, 1), text: cell_text(rows, 0, 2) })
 }
 
 priv fn Client.perform(mut c: Client, mut db: bsqlite.Database, job: Job) -> str needs { Online } fails { LinkError, MediaError, bsqlite.Error, std.os.Errno } {
@@ -66,11 +81,29 @@ priv fn Client.perform(mut c: Client, mut db: bsqlite.Database, job: Job) -> str
     if job.arg.is_empty() { return c.deliver(mut db, to, "text", text_message(job.text, "", "", "").view_of())? }
     let found = known_message(mut db, chat, job.arg)? ?? fail LinkError.Refused("the message to answer isn't in this chat")
     let sender = (lid_of(mut db, found.sender)? ?? found.sender.clone()).bare().to_text()
-    c.deliver(mut db, to, "text", text_message(job.text, job.arg, sender, found.text).view_of())?
+    let text = match found.kind {
+        "voice" | "audio" => "Voice message"
+        "image" => if found.text.is_empty() { "Photo" } else { found.text.clone() }
+        _ => found.text.clone()
+    }
+    c.deliver(mut db, to, "text", text_message(job.text, job.arg, sender, text).view_of())?
+}
+
+priv fn Client.fetch_media(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
+    if !wants_media(mut db)? { return }
+    let m = next_media(mut db, false, now_s())? ?? return
+    try {
+        let data = c.download(m.source)?
+        keep_media(mut db, m, data.view_of())?
+    } catch {
+        MediaError.Gone => drop_media(mut db, m.chat, m.id)?
+        MediaError.Tampered | MediaError.Unavailable(_) | LinkError.Refused(_) | LinkError.Silent => postpone_media(mut db, m, now_s())?
+        e => fail e
+    }
 }
 
 priv fn Client.work(mut c: Client, mut db: bsqlite.Database) needs { Online } fails { LinkError, bsqlite.Error, std.os.Errno } {
-    let job = next_job(mut db)? ?? return
+    let job = next_job(mut db)? ?? return c.fetch_media(mut db)?
     if !start_job(mut db, job.seq)? { return }
     if job.kind != "history" && now_s() - job.at > JOB_PATIENCE {
         finish_job(mut db, job.seq, "failed", "WhatsApp was not connected in time, nothing was sent")?
@@ -83,6 +116,7 @@ priv fn Client.work(mut c: Client, mut db: bsqlite.Database) needs { Online } fa
         LinkError.Refused(why) => finish_job(mut db, job.seq, "failed", why)?
         LinkError.Silent => finish_job(mut db, job.seq, "failed", "WhatsApp did not confirm in time, so check the chat before trying again")?
         MediaError.Unavailable(why) => finish_job(mut db, job.seq, "failed", why)?
+        MediaError.Gone => finish_job(mut db, job.seq, "failed", "the file is no longer on WhatsApp's servers")?
         MediaError.Tampered => finish_job(mut db, job.seq, "failed", "the downloaded file did not match its signature")?
         e => {
             if job.kind != "history" { finish_job(mut db, job.seq, "failed", "the connection dropped, so check the chat before trying again")? }
@@ -120,7 +154,7 @@ priv fn run_link(mut db: bsqlite.Database, endpoint: Endpoint, own: Jid) -> Endi
     }
 }
 
-priv fn rest(seconds: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds.to_i64())) }
+pub fn rest(seconds: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds.to_i64())) }
 
 pub fn login_wanted(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     (std.num.parse_u64(get_text(mut db, "login_until")?) ?? 0) > now_s().to_u64()

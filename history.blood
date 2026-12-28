@@ -76,7 +76,7 @@ pub fn absorb_history(mut db: bsqlite.Database, own: Jid, data: [u8]) needs { st
 }
 
 @derive(Eq, Show)
-pub enum MediaError { Tampered, Unavailable(str) }
+pub enum MediaError { Tampered, Gone, Unavailable(str) }
 
 pub struct Remote { pub keys: str, pub path: str, pub key: Vec<u8>, pub sha: Vec<u8>, pub enc_sha: Vec<u8> }
 
