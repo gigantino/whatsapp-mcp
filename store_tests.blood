@@ -93,6 +93,48 @@ test "a chat search also finds people without a chat, once" {
     }
 }
 
+test "people show their phone number unless WhatsApp hides it" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_tables(mut db)?
+        let luca = "41790000000@s.whatsapp.net"
+        name_contact(mut db, Jid.parse(luca), "Luca", "")?
+        name_contact(mut db, Jid.parse("39333000000@s.whatsapp.net"), "Anna", "")?
+        save_message(mut db, stamp(luca, luca, "A", false, 100), said("ciao"), true)?
+        save_message(mut db, stamp("5@g.us", luca, "B", false, 200), said("ciao"), true)?
+        save_message(mut db, stamp("5@g.us", "77000000000@lid", "C", false, 300), said("ciao"), true)?
+        save_message(mut db, stamp("77000000000@lid", "77000000000@lid", "D", false, 400), said("ciao"), true)?
+        save_message(mut db, stamp("0@s.whatsapp.net", "0@s.whatsapp.net", "E", false, 500), said("ciao"), true)?
+        assert [c.phone.clone() for c in chat_rows(mut db, "", 30)?] == ["", "", "", "+41790000000"]
+        assert [m.from_phone.clone() for m in message_rows(mut db, "5@g.us", "", Span {}, 10)?] == ["+41790000000", ""]
+        for query in ["+41790000000", "+4179", "0041 79 000 00 00", "+41 (79) 000-00-00"] {
+            let found = chat_rows(mut db, query, 30)?
+            assert found.len() == 1 && found[0].name == "Luca"
+        }
+        assert chat_rows(mut db, "+39 333 000 000", 30)?[0].phone == "+39333000000"
+    }
+}
+
+test "a shared contact shows the phone numbers on the card" {
+    let mario = proto.Writer.new()
+    mario.string(1, "Mario Rossi")
+    mario.string(16, "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Rossi;Mario;;;\r\nFN:Mario Rossi\r\nitem1.TEL;waid=393330000000:+39 333 000 0000\r\nitem1.X-ABLabel:TEL\r\nTEL;type=HOME:02 0000 000\r\nEND:VCARD")
+    let shop = proto.Writer.new()
+    shop.string(1, "Shop")
+    shop.string(16, "BEGIN:VCARD\nVERSION:4.0\nFN:Shop\nURL:https://example.com\nEND:VCARD")
+    let one = proto.Writer.new()
+    one.message(4, mario.view_of())
+    assert (read_body(one.view_of()) ?? said("")).text == "Mario Rossi: +39 333 000 0000, 02 0000 000"
+    let both = proto.Writer.new()
+    both.string(1, "2 contacts")
+    both.message(2, mario.view_of())
+    both.message(2, shop.view_of())
+    let message = proto.Writer.new()
+    message.message(13, both.view_of())
+    assert (read_body(message.view_of()) ?? said("")).text == "2 contacts\n- Mario Rossi: +39 333 000 0000, 02 0000 000\n- Shop"
+}
+
 test "a voice note becomes its length and what was said" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?

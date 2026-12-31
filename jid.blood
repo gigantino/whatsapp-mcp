@@ -6,6 +6,7 @@ pub const LID_SERVER: str = "lid"
 pub const BROADCAST_SERVER: str = "broadcast"
 pub const HOSTED_SERVER: str = "hosted"
 pub const HOSTED_LID_SERVER: str = "hosted.lid"
+pub const SHORTEST_NUMBER: u64 = 7
 
 @derive(Eq, Show, Hash)
 pub struct Jid {
@@ -42,6 +43,10 @@ pub fn Jid.bare(j: Jid) -> Jid { Jid.new(j.user, j.server) }
 pub fn Jid.is_empty(j: Jid) -> bool { j.server.is_empty() }
 
 pub fn Jid.is_group(j: Jid) -> bool { j.server == GROUP_SERVER }
+
+pub fn Jid.phone(j: Jid) -> str {
+    if j.server == USER_SERVER && j.user.len() >= SHORTEST_NUMBER { "+${j.user}" } else { "" }
+}
 
 pub fn Jid.domain(j: Jid) -> u8 {
     if j.server == LID_SERVER { 1 } else if j.server == HOSTED_SERVER { 128 } else if j.server == HOSTED_LID_SERVER { 129 } else { 0 }

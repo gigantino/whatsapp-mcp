@@ -45,6 +45,21 @@ priv fn plain(kind: str, text: str) -> Body {
     Body { kind: kind.clone(), text: text.clone(), quoted: "", change: .New, media: .None }
 }
 
+priv fn card_text(card: [u8]) -> str {
+    let numbers: Vec<str> = []
+    for line in pb_text(card, 16).lines() {
+        let colon = line.find(":") ?? continue
+        let label: str = line[0..colon].clone()
+        let number: str = line[colon + 1..line.len()].clone()
+        let kind = label.split(";")[0]
+        if kind != "TEL" && !kind.ends_with(".TEL") { continue }
+        number = number.replace("tel:", "").trim().clone()
+        if !number.is_empty() { numbers.push(number) }
+    }
+    let name = pb_text(card, 1)
+    if numbers.is_empty() { name } else { "$name: ${std.text.join(numbers, ", ")}" }
+}
+
 pub fn read_body(data: [u8]) -> Option<Body> {
     let inner = unwrap_message(data)
     let m = inner.view_of()
@@ -84,8 +99,12 @@ pub fn read_body(data: [u8]) -> Option<Body> {
         let v = x.view_of()
         return .Some(Body { quoted: quoted_in(v), ..plain("sticker", pb_text(v, 25)) })
     }
-    if pb_find(m, 4) is .Some(x) { return .Some(plain("contact", pb_text(x.view_of(), 1))) }
-    if pb_find(m, 13) is .Some(x) { return .Some(plain("contact", pb_text(x.view_of(), 1))) }
+    if pb_find(m, 4) is .Some(x) { return .Some(plain("contact", card_text(x.view_of()))) }
+    if pb_find(m, 13) is .Some(x) {
+        let text = pb_text(x.view_of(), 1)
+        for card in pb_list(x.view_of(), 2) { text = "$text\n- ${card_text(card.view_of())}" }
+        return .Some(plain("contact", text))
+    }
     for field in [5u64, 18u64] {
         if pb_find(m, field) is .Some(x) {
             let v = x.view_of()

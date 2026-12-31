@@ -7,6 +7,8 @@ pub struct LastRow { pub from: str, pub kind: str, pub text: str }
 pub struct ChatRow {
     pub chat: str
     pub name: str
+    @std.Json(omit_empty: true)
+    pub phone: str
     pub unread: i64
     pub last_message_at: str
     @std.Json(omit_empty: true)
@@ -23,6 +25,8 @@ pub struct MessageRow {
     pub chat_name: str
     pub from: str
     pub from_name: str
+    @std.Json(omit_empty: true)
+    pub from_phone: str
     pub from_me: bool
     pub at: str
     pub kind: str
@@ -87,8 +91,22 @@ priv fn last_row(mut db: bsqlite.Database, chat: str) -> Option<LastRow> needs {
     .None
 }
 
+priv fn number_in(text: str) -> str {
+    let digits = ""
+    for x in std.bytes.of_str(text) {
+        if x >= '0' && x <= '9' { digits.push_byte(x) } else if x != '+' && x != ' ' && x != '-' && x != '(' && x != ')' && x != '.' { return "" }
+    }
+    if digits.len() < SHORTEST_NUMBER { return "" }
+    if digits.starts_with("00") { digits[2..digits.len()].clone() } else { digits }
+}
+
+priv fn is_wanted(query: str, chat: str, names: str) -> bool {
+    let phone = Jid.parse(chat).phone()
+    let number = number_in(query)
+    fold("$names\n$chat\n$phone").contains(fold(query)) || (!number.is_empty() && phone.contains(number))
+}
+
 pub fn chat_rows(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ChatRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let wanted = fold(query)
     let most = limit.to_u64()
     let rows = db.query("SELECT c.jid, $CHAT_NAME, c.unread, c.last_at, COALESCE(k.push_name, '') FROM chats c LEFT JOIN contacts k ON k.jid = c.jid ORDER BY c.last_at DESC")?
     let out: Vec<ChatRow> = []
@@ -96,8 +114,8 @@ pub fn chat_rows(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ChatRo
         if out.len() == most { return out }
         let chat = cell_text(rows, i, 0)
         let name = cell_text(rows, i, 1)
-        if !fold("$name\n${cell_text(rows, i, 4)}\n$chat").contains(wanted) { continue }
-        out.push(ChatRow { name, unread: cell_int(rows, i, 2), last_message_at: when(cell_int(rows, i, 3)), last_message: last_row(mut db, chat)?, chat })
+        if !is_wanted(query, chat, "$name\n${cell_text(rows, i, 4)}") { continue }
+        out.push(ChatRow { name, phone: Jid.parse(chat).phone(), unread: cell_int(rows, i, 2), last_message_at: when(cell_int(rows, i, 3)), last_message: last_row(mut db, chat)?, chat })
     }
     if query.is_empty() { return out }
     let people = db.query("SELECT jid, COALESCE(NULLIF(name, ''), push_name), push_name FROM contacts WHERE jid NOT IN (SELECT jid FROM chats) ORDER BY name = '', name, push_name")?
@@ -105,8 +123,8 @@ pub fn chat_rows(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ChatRo
         if out.len() == most { return out }
         let chat = cell_text(people, i, 0)
         let name = cell_text(people, i, 1)
-        if !fold("$name\n${cell_text(people, i, 2)}\n$chat").contains(wanted) { continue }
-        out.push(ChatRow { chat, name, unread: 0, last_message_at: "", last_message: .None })
+        if !is_wanted(query, chat, "$name\n${cell_text(people, i, 2)}") { continue }
+        out.push(ChatRow { name, phone: Jid.parse(chat).phone(), chat, unread: 0, last_message_at: "", last_message: .None })
     }
     out
 }
@@ -181,6 +199,7 @@ priv fn message_row(mut db: bsqlite.Database, row: i64) -> MessageRow needs { st
         chat_name: name_of(mut db, chat)?
         from_name: if from_me { "me" } else { name_of(mut db, sender)? }
         text: with_names(mut db, cell_text(rows, 0, 6))?
+        from_phone: Jid.parse(sender).phone()
         id, chat, from: sender, from_me, at: when(cell_int(rows, 0, 4)), kind: cell_text(rows, 0, 5), photo: cell_text(rows, 0, 9)
         reply_to: if quoted.is_empty() { .None } else { .Some(quoted) }
         edited: cell_int(rows, 0, 8) != 0, reactions
@@ -191,15 +210,8 @@ pub fn find_target(mut db: bsqlite.Database, given: str) -> Target needs { std.s
     let text = given.trim()
     if text.is_empty() { return .Unknown }
     if text.contains("@") { return .Found(shown(mut db, Jid.parse(text))?) }
-    let digits = ""
-    let number = true
-    for x in std.bytes.of_str(text) {
-        if x >= '0' && x <= '9' { digits.push_byte(x) } else if x != '+' && x != ' ' && x != '-' && x != '(' && x != ')' && x != '.' { number = false }
-    }
-    if number && digits.len() >= 7 {
-        if digits.starts_with("00") { digits = digits[2..digits.len()].clone() }
-        return .Found("$digits@$USER_SERVER")
-    }
+    let number = number_in(text)
+    if !number.is_empty() { return .Found("$number@$USER_SERVER") }
     let args = [v(text)]
     let rows = db.query_params("SELECT jid FROM contacts WHERE name = ?1 COLLATE NOCASE OR push_name = ?1 COLLATE NOCASE UNION SELECT jid FROM chats WHERE name = ?1 COLLATE NOCASE", args)?
     if rows.len() == 1 { return .Found(cell_text(rows, 0, 0)) }
